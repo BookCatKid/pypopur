@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Self
 
+from .ble_protocol import DpType
 from .dps import (
     DpId,
     decode_dp102,
@@ -64,6 +65,36 @@ class PopurClient:
                 device_id,
                 local_key,
                 protocol_version=protocol_version,
+                timeout=timeout,
+            )
+        )
+
+    @classmethod
+    def ble(
+        cls,
+        address: str,
+        local_key: str,
+        *,
+        ble_device_id: str | None = None,
+        virtual_id: str | None = None,
+        dp_types: Mapping[int, DpType] | None = None,
+        timeout: float = 7.0,
+    ) -> PopurClient:
+        """Experimental Tuya BLE-v4 transport for an already-bound device.
+
+        S7 compatibility is NOT established: the internal board-to-board
+        Bluetooth radio is not the Tuya app-side GATT connection. This
+        constructor performs no I/O, pairing or cloud activation.
+        """
+        from .ble import BleTuyaTransport
+
+        return cls(
+            BleTuyaTransport(
+                address,
+                local_key,
+                ble_device_id=ble_device_id,
+                virtual_id=virtual_id,
+                dp_types=dp_types,
                 timeout=timeout,
             )
         )
