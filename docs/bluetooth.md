@@ -4,6 +4,17 @@ The optional Tuya BLE v4 transport in this draft is based on firmware-side rever
 
 ## Proven packet format
 
+The S7 reports Tuya's generic Wi-Fi/BLE combo firmware **v3.0.30**
+(firmware key `keyukmh93ew3retr`), released January 9, 2025 according to
+[Tuya's version history](https://developer.tuya.com/en/docs/mcu-standard-protocol/version_history?id=Keso963kpkr9o).
+[Tuya documents](https://developer.tuya.com/en/docs/mcu-standard-protocol/mcusdk-wifi-ble?id=Kd6dslc934si1)
+that combo modules enable BLE when cloud and LAN are unavailable, but this
+is **generic guidance**—S7-specific BLE behavior and DP support are unknown.
+A public v1.1.11 reference firmware (not the S7's installed v3.0.30) has the
+strings `tuya_ble_monitor_timer_cb`, `cloud connected, stop adv` and
+`cloud disconnected, start adv`; this supports a generic offline BLE mode,
+not a validated S7 feature.
+
 The Tuya BLE firmware SDK (https://github.com/hjytry/tuya-ble-sdk) implements GATT service `0000FD50-0000-1000-8000-00805F9B34FB`, write characteristic `00000001-0000-1001-8001-00805F9B07D0`, and notify characteristic `00000002-0000-1001-8001-00805F9B07D0`. The C sources `tuya_ble_mutli_tsf_protocol.c`, `tuya_ble_data_handler.c`, `tuya_ble_utils.c`, and `tuya_ble_api.c` define fragment envelopes, AES-128-CBC/CRC16 frames, and the BLE v4 device-info, datapoint read/write and report layouts. The MD5 login/session-key convention is cross-checked with the open ha_tuya_ble implementation, not yet proven on an S7. See Tuya's [GATT documentation](https://developer.tuya.com/en/docs/iot-device-dev/Porting-Guide-BLE?id=Kam0xjtz4n6e0).
 
 Android 2.0.0 and 2.1.0's BLE handler `com.thingclips.sdk.device.bqpdbqq` has identical DEX disassembly except for build metadata, and both APKs have the same 20 native libraries. That SDK handler uses `isBleLocalOnline` before calling `IThingBleManager.publishDps`. It is generic Tuya SDK code, not evidence that the S7 accepts post-pairing BLE DP writes.
