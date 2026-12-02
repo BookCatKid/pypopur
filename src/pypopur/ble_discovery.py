@@ -1,6 +1,6 @@
 """Tuya P4 advertisement identification recovered from Popur Android 2.1.0.
 
-The app's qpqqdbp parses manufacturer 0x07D0, service data 0x01A2,
+The app's qpqqdbp parses manufacturer 0x07D0 and FD50 service data,
 and AES-CBC-encoded IDs; pdbpbdq matches bound devices by UUID or MAC.
 Do not confuse the distinct S7 LB24KCTRL inter-board BLE radio with this.
 """
@@ -14,8 +14,8 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 P4_MANUFACTURER = 0x07D0
-P4_SERVICE_UUID = "000001a2-0000-1000-8000-00805f9b34fb"
-P4_GATT_UUID = "0000fd50-0000-1000-8000-00805f9b34fb"
+P4_SERVICE_UUID = "0000fd50-0000-1000-8000-00805f9b34fb"
+P4_GATT_UUID = P4_SERVICE_UUID
 _BASE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
@@ -65,11 +65,12 @@ def parse_tuya_p4_advertisement(
     *,
     rssi: int | None = None,
 ) -> TuyaBleAdvertisement | None:
-    """Decode the APK's Tuya P4 manufacturer/service-data advertisement.
+    """Decode Tuya P4 manufacturer and FD50 service-data advertisements.
 
-    The 0x01A2 service-data value supplied by Bleak excludes the two-byte
-    AD service UUID already stripped by Bleak. Non-P4/invalid frames are
-    not guessed into S7 identities.
+    Bleak exposes manufacturer ID 0x07D0 as a dict key and strips its two
+    company-ID bytes. It likewise strips the FD50 AD service UUID from
+    service_data: the value starts at the v4 frame-control bytes.
+    The actual S7 advertising format was independently captured with BlueZ.
     """
     raw = manufacturer_data.get(P4_MANUFACTURER)
     service = next(
@@ -108,8 +109,8 @@ def parse_tuya_p4_advertisement(
     else:
         return None
 
-    # Android parses 0x01A2 frame-control from service data, not the
-    # GATT FD50 service, and requires protocol nibble 4 or 5.
+    # FD50 service data begins with the v4 frame-control bytes; the
+    # 0x01A2 UUID is an alternative AD 0x02/0x03 discovery marker.
     encrypted = bool(service[0] & 0x01)
     bound = bool(service[0] & 0x08)
     pos = 2 + (pv == 5)

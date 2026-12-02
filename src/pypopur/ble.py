@@ -101,7 +101,7 @@ class BleTuyaTransport(PopurTransport):
         product_schema: Mapping[str, SchemaBean] | None = None,
         beacon_key: bytes | None = None,
         secret_key: str | None = None,
-        new_security: bool = False,
+        new_security: bool | None = None,
         timeout: float = 7.0,
         fragment_size: int = DEFAULT_FRAGMENT_SIZE,
         gatt_factory: Callable[[Any, float], Any] = _default_gatt_client,
@@ -135,7 +135,8 @@ class BleTuyaTransport(PopurTransport):
         self._device_id = device_id
         self._beacon_key = beacon_key
         self._secret_key = secret_key
-        self._new_security = new_security
+        self._requested_new_security = new_security
+        self._new_security = bool(new_security)
         self._login_key = (
             new_login_key(local_key, secret_key)
             if new_security and secret_key is not None
@@ -208,6 +209,28 @@ class BleTuyaTransport(PopurTransport):
                     )
                 record, target = match
                 self._last_discovered_address = record.address
+                if self._requested_new_security is None:
+                    # Controller-level security: 512 means upgraded security,
+                    # and 1024 together with 512 selects security level 2.
+                    level = (
+                        2 if record.flags & 0x600 == 0x600 else (1 if record.flags & 0x200 else 0)
+                    )
+                    if level == 1:
+                        raise HandshakeError(
+                            "BLE security level 1 (flags 11/12) is not implemented"
+                        )
+                    if level == 2 and self._secret_key is None:
+                        raise HandshakeError(
+                            "BLE device requires new-security credentials; pass existing secret_key"
+                        )
+                    self._new_security = level == 2
+                    self._login_key = (
+                        new_login_key(self._local_key, self._secret_key)
+                        if self._new_security and self._secret_key is not None
+                        else login_key(self._local_key)
+                    )
+                    self._login_flag = FLAG_NEW_LOGIN if self._new_security else FLAG_LOGIN
+                    self._session_flag = FLAG_NEW_SESSION if self._new_security else FLAG_SESSION
             client = self._gatt_factory(target, self._timeout)
             self._gatt = client
             try:

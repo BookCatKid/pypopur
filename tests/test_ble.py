@@ -497,7 +497,7 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bleak_scanner_discovers_only_decoded_tuya_p4(self):
         # Fixed fixture from qbqqdbd P4 advertisement decoder:
-        # 0x07D0 manufacturer + 0x01A2 service data + AES-encoded UUID.
+        # 0x07D0 manufacturer + FD50 service data + AES-encoded UUID.
         service = bytes.fromhex("4900001074616b6575386b6b61336e617730726b")
         manufacturer = bytes.fromhex("04000808359baa89863429ca52e007d1fe6f61b3")
 
@@ -523,7 +523,7 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
                             service_uuids=[],
                             manufacturer_data={2000: manufacturer},
                             service_data={
-                                "000001a2-0000-1000-8000-00805f9b34fb": service,
+                                "0000fd50-0000-1000-8000-00805f9b34fb": service,
                             },
                             local_name="BLE S7",
                             rssi=-51,
@@ -587,6 +587,62 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(transport.connected)
         self.assertEqual(transport._last_discovered_address, backend_device.address)
         await transport.close()
+
+    async def test_auto_select_new_security_from_live_s7_advertising_bits(self):
+        from pypopur.ble_discovery import TuyaBleAdvertisement
+
+        # Real S7 advertising flags were 0x700 (security level 2).
+        adv = TuyaBleAdvertisement(
+            "rotating-radio",
+            "TUYA_",
+            -70,
+            "0123456789abcdef",
+            None,
+            None,
+            404,
+            4,
+            True,
+            0x700,
+        )
+        target = SimpleNamespace(address="rotating-radio")
+
+        async def found(uuid, *, device_mac, timeout):
+            return adv, target
+
+        pair_data = (
+            b"0123456789abcdef"
+            + KEY[:6].encode()
+            + b"a" * 22
+            + b"\x00\x01"
+            + KEY.encode()
+            + SECRET_KEY.encode()
+            + bytes(4)
+        )
+        fake = FakeGatt(new_security=True, expected_pair=pair_data)
+        transport = BleTuyaTransport(
+            None,
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            secret_key=SECRET_KEY,
+            gatt_factory=lambda device, timeout: fake,
+        )
+        with patch("pypopur.ble.find_bound_tuya_ble", new=found):
+            await transport.connect()
+        self.assertEqual(transport._login_flag, FLAG_NEW_LOGIN)
+        self.assertEqual(transport._session_flag, FLAG_NEW_SESSION)
+        self.assertEqual(fake.writes[1].payload, pair_data)
+        await transport.close()
+
+        missing_secret = BleTuyaTransport(
+            None, KEY, device_uuid="0123456789abcdef", device_id="a" * 22
+        )
+        with (
+            patch("pypopur.ble.find_bound_tuya_ble", new=found),
+            self.assertRaisesRegex(HandshakeError, "existing secret_key"),
+        ):
+            await missing_secret.connect()
+        self.assertIsNone(missing_secret._gatt)
 
     async def test_auto_scan_fails_closed_without_bound_identity_match(self):
         transport = BleTuyaTransport(

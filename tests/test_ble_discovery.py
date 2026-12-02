@@ -6,9 +6,12 @@ matching the compiled qpqqdbp decoder, not the library's frame encoder.
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from pypopur.ble_discovery import (
     P4_MANUFACTURER,
@@ -46,6 +49,30 @@ class ScanWireTests(unittest.TestCase):
                 0,
             ),
         )
+
+    def test_real_s7_fd50_advertising_layout_with_synthetic_uuid(self):
+        # The live S7 advertised 0x07D0 manufacturer data, FD50 service
+        # data and frame-control bytes 0x4b 0x0c. This fixture deliberately
+        # uses synthetic identity data, not the user's device UUID.
+        service = bytes.fromhex("4b0c0010") + bytes(range(0x80, 0x90))
+        key = hashlib.md5(service).digest()
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(key)).encryptor()
+        encrypted_uuid = encryptor.update(b"0123456789abcdef") + encryptor.finalize()
+        manufacturer = bytes.fromhex("00000ca8") + encrypted_uuid
+        adv = parse_tuya_p4_advertisement(
+            "synthetic",
+            "TUYA_",
+            {P4_MANUFACTURER: manufacturer},
+            {P4_SERVICE_UUID: service},
+        )
+        self.assertIsNotNone(adv)
+        assert adv is not None
+        self.assertEqual(adv.device_uuid, "0123456789abcdef")
+        self.assertEqual(adv.device_type, 404)
+        self.assertEqual(adv.protocol_version, 4)
+        self.assertTrue(adv.is_bound)
+        self.assertEqual(adv.flags, 0x700)
+        self.assertIsNone(adv.product_id)
 
     def test_twenty_character_encoded_uuid_from_encrypted_advertisement(self):
         # Fixed vector generated from the APK's base62 packing and AES-CBC layout.
