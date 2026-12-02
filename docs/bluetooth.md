@@ -25,28 +25,47 @@ This performs scanning only, returning `(address, name)` candidates with a **val
 ## Use with an already-activated device
 
 ```python
-from pypopur import PopurClient, DpType
+from pypopur import PopurClient
 
 client = PopurClient.ble(
-    None,                         # scan for this specific already-bound S7
+    None,  # scan for this particular already-bound S7
     "EXISTING-16-CHAR-LOCAL-KEY",
     device_uuid="EXISTING-DEVICE-UUID",
     device_id="EXISTING-CLOUD-DEVICE-ID",
-    secret_key="EXISTING-DEVICE-SECRET-KEY",  # needed for this S7's security level 2
-    dp_types={1: DpType.BOOL},  # use your verified device schema instead
+    secret_key="EXISTING-DEVICE-SECRET-KEY",
+    product_id="63mvaowa9snym978",
 )
 async with client:
-    print(await client.read_dps())             # all available datapoints
+    snapshot = await client.refresh()  # same DeviceSnapshot as LAN/cloud
+    print(snapshot.notifications)
+    print(snapshot.raw_dps)
+    print(await client.read_dps({112, 113}))  # selective BLE DP query
+    # Same high-level methods, when you deliberately want to operate it:
+    # await client.start_cleaning()
+    # await client.control_sifter("open")
+    # await client.set_notifications(snapshot.notifications)             # all available datapoints
     print(await client.read_dps({112, 113}))  # query only these IDs
 ```
 
 Passing `address=None` is the **official-style discovery path** for an existing device. Bleak streams advertisements and **stops immediately when the matching bound identity is found**, instead of waiting the full scan timeout. The library decodes manufacturer/FD50 service data, decrypts the P4 UUID, and matches it to `device_uuid` or `device_mac="AA:BB:..."`. It never selects the first arbitrary Tuya device or trusts a peripheral name. It passes the Bleak `BLEDevice` object directly to the GATT client (including on macOS) and rescans on reconnect. You can supply a known Bluetooth address instead of `None` to skip discovery, but then you must explicitly specify `new_security=True` for the S7.
 
-`device_uuid` supports an ordinary ASCII UUID up to 16 bytes or a Tuya 20-character encoded UUID. `device_id` is a different identifier, up to 22 ASCII bytes. Do not interchange them. For writes, prefer `product_schema=verified_schema_map` (an existing `SchemaBean` mapping); otherwise supply `dp_types` and ordered `enum_ranges` from the real product schema, not guesses.
+`device_uuid` supports an ordinary ASCII UUID up to 16 bytes or a Tuya 20-character encoded UUID. `device_id` is a different identifier, up to 22 ASCII bytes. Do not interchange them. For **product `63mvaowa9snym978`**, the library now automatically uses the 56-property model fetched via the official read-only product ThingModel endpoint and stored in `pypopur.s7_ble_schema`. It includes the actual BLE wire types and ordered enum choices, so the same `PopurClient` methods work with BLE without manually supplying `dp_types` or `enum_ranges`, and without a cloud connection at control time. This applies by default when `product_id` is omitted or matches that verified model. **Pass the actual product ID**, especially when working with another device variant. For a different product model, supply `thing_model=await account.thing_model(product_id)` while credentials and cloud are available, or `product_schema=verified_schema_map` / explicit `dp_types` and `enum_ranges`. You can cache either model offline; a deliberately different `product_id` does not get the wrong default S7 schema.
 
 If the activated device requires its existing 16-byte beacon key, pass `beacon_key=key_bytes`. The code stops before pairing if the device requests that key and it is missing.
 
 For **newer symmetric security**, provide the device's *existing* `secret_key`. When using `address=None`, the library reads the device's advertisement and automatically chooses the actual legacy or level-2 security mode (default `new_security=None`). The live S7 advertised capability flags `0x700`, selecting security level 2, so its existing secret key is needed to establish a P4 session. This selects the APK's MD5(full local key + secret key) device-info key (flag 14) and session key (flag 15). With a manually supplied address that skips scanning, use `new_security=True` if the device is known to require it. Explicit `new_security=False` selects classic local-key mode. Level-1 security-update (flags 11/12) is not yet implemented. The presence of a secret key alone never determines the mode.
+
+## High-level API parity and data availability
+
+`PopurClient.ble()` is a normal `PopurClient`; the same `refresh()`, `read_dps()`, `write_dps()`, `start_cleaning()`, `pause_cleaning()`, `control_sifter()`, `set_machine_control()`, `set_power()`, `set_notifications()`, packed-settings setters and read-modify-write helpers exist for BLE just as for LAN/cloud. The bundled model provides the real product types for **56 DP properties**, including the exact enum string-to-index encodings for DP22, DP28, DP107, DP108 and DP109. This is local codec support; **it is not a claim that every command has been physically actuated**. Mechanical and reboot controls have been tested against a simulated peer only. Physical BLE writes verified so far are same-value notification preferences (including DP112 and DP113) with six-byte acknowledgements and correct readbacks.
+
+**Real-device read results:** S7 firmware `3.0.30` returned 24 IDs in the normal BLE state query: `1, 7, 8, 12, 15, 22, 109, 110, 112–125 (except 116 is a numeric counter, not a notification switch), 146, 152`. All 24 transmitted BLE type tags matched the bundled cloud ThingModel. `refresh()` decodes the returned data into the same `DeviceSnapshot` object as LAN/cloud. The absent fields remain absent; no artificial values are inserted.
+
+**Cloud-vs-BLE data coverage:** the same bound S7's authenticated mobile-device record currently contains **40 cached DP IDs**; the physical full-state BLE query returned **24 of those 40**. The 16 present only in the cloud-cached state were `10, 14, 19, 20, 31, 101, 102, 103, 104, 105, 106, 107, 108, 111, 126, 150`. This is a snapshot of the current device state, not proof that every unreported DP is permanently unavailable through every BLE command.
+
+**Unanswered Bluetooth reads:** targeted `0x0003` queries for DP101, 102, 103, 104, 105, 106, 31, 108 and 111 individually produced no BLE report. Grouped queries for other nonreported product properties also timed out. Therefore, on this firmware, raw `DP102/104/105` packed settings are **not currently obtainable via the implemented BLE query protocol**, so helpers such as `set_status_light()`, `set_buzzer()`, `set_clean_delay()`, `update_dustbin_settings()` and `set_key_lock()` cannot safely perform their read-modify-write sequence using BLE alone. They fail rather than overwrite an unknown current configuration. Complete-setting writes (`set_system_settings(settings)`, `set_dustbin_settings(settings)`, `set_key_settings(settings)`) have valid encoders and BLE schema types, but are not physically verified and should only be used with known current models. These missing reads may require another device mechanism; they are **not proof** that the hardware can never supply them.
+
+Cloud-only history, pet profiles, account management, and server-side records are separate `PopurAccount` operations, not data exposed by the BLE datapoint protocol. Bluetooth still cannot connect while the Wi-Fi/cloud-connected S7 stops advertising its `FD50` interface.
 
 ## Implemented
 
@@ -82,6 +101,6 @@ This is the **P4** implementation, not Tuya's distinct P2 (`1910/2B11/2B10`) pro
 
 The official APK has additional **server-assisted certificate authentication** for devices with **both** relevant flags set (`0x02` and `0x08`). This offline transport does not implement that cloud-assisted challenge sequence and raises a clear handshake error in that case. Additional v4.8 structured datapoint capabilities have not been verified on S7 hardware.
 
-The automated tests use APK-derived encodings and a simulated peer, including **synthetic**, non-private advertising fixtures. Separate live, authenticated verification against the real S7 succeeded for device-info decryption, bound pairing, session-key exchanges, 24-datapoint state reports, report acknowledgements, a six-byte acknowledged no-op write of DP112, readback, disconnect and reconnection. **Unverified:** motor/actuator commands (deliberately not tested), certificate-server authentication, level-1 security, P2 hardware, unbinding, initial provisioning, and non-default negotiated ATT MTUs on this Pi's BlueZ adapter. No actual device secret, UUID or captured encrypted packet should be committed to public fixtures.
+The automated tests use APK-derived encodings and a simulated peer, including **synthetic**, non-private advertising fixtures and high-level `PopurClient` command tests against the full 56-property S7 ThingModel. Separate live, authenticated verification against the real S7 succeeded for device-info decryption, bound pairing, session-key exchanges, 24-datapoint state reports, report acknowledgements, a six-byte acknowledged no-op write of DP112, readback, disconnect and reconnection. **Unverified:** motor/actuator commands (deliberately not tested), certificate-server authentication, level-1 security, P2 hardware, unbinding, initial provisioning, and non-default negotiated ATT MTUs on this Pi's BlueZ adapter. No actual device secret, UUID or captured encrypted packet should be committed to public fixtures.
 
 Reverse engineering references: the compiled 2.1.0 APK classes `qqbdppb`, `bpbqbqp`, `qbdbdbd`, `ddbpdpq`, `DpsSendRep`; the generic firmware-side [Tuya BLE SDK](https://github.com/hjytry/tuya-ble-sdk) is a secondary reference, not a substitute for the compiled app.

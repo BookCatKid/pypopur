@@ -948,3 +948,310 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(BleProtocolError, "exact BLE type"):
             await transport.write_dps({108: "start_scoop"})
         self.assertEqual(fake.writes, [])
+
+
+class S7HighLevelBleParityTests(unittest.IsolatedAsyncioTestCase):
+    """Run the same PopurClient control methods using a BLE peer in memory.
+
+    No physical actuator is involved. Schemas are from the S7's real product
+    model, not hand-written enum orders supplied to each test.
+    """
+
+    def build_client(self, fake: FakeGatt):
+        from pypopur import PopurClient
+
+        client = PopurClient.ble(
+            "mock-gatt",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            product_id="63mvaowa9snym978",
+        )
+        client.transport._gatt_factory = lambda address, timeout: fake
+        return client
+
+    def test_product_schema_is_complete_and_cloud_free(self):
+        from pypopur import PopurClient
+        from pypopur.s7_ble_schema import (
+            S7_BLE_ACCESS,
+            S7_BLE_ENUM_RANGES,
+            S7_BLE_TYPES,
+            S7_PRODUCT_ID,
+            s7_ble_schema,
+        )
+
+        self.assertEqual(S7_PRODUCT_ID, "63mvaowa9snym978")
+        self.assertEqual(len(S7_BLE_TYPES), 56)
+        self.assertEqual(S7_BLE_TYPES[1], DpType.BOOL)
+        self.assertEqual(S7_BLE_TYPES[101], DpType.RAW)
+        self.assertEqual(S7_BLE_TYPES[102], DpType.RAW)
+        self.assertEqual(S7_BLE_TYPES[125], DpType.BITMAP)
+        self.assertEqual(S7_BLE_TYPES[109], DpType.ENUM)
+        self.assertEqual(S7_BLE_ENUM_RANGES[108], ("close", "open", "start_scoop", "pause_scoop"))
+        self.assertEqual(S7_BLE_ENUM_RANGES[109], ("power_on", "power_off", "reboot"))
+        self.assertEqual(S7_BLE_ENUM_RANGES[107][1], "zeoring")
+        self.assertEqual(S7_BLE_ACCESS[125], "ro")
+        self.assertNotIn(109, S7_BLE_ACCESS)
+
+        left, _ = s7_ble_schema()
+        left.clear()
+        right, _ = s7_ble_schema()
+        self.assertEqual(len(right), 56)
+
+        default_client = PopurClient.ble(
+            "fake",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+        )
+        self.assertEqual(len(default_client.transport._dp_types), 56)
+        different_product = PopurClient.ble(
+            "fake",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            product_id="other-tuya-product",
+        )
+        self.assertEqual(different_product.transport._dp_types, {})
+        explicit = PopurClient.ble(
+            "fake",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            dp_types={1: DpType.BOOL},
+        )
+        self.assertEqual(explicit.transport._dp_types, {1: DpType.BOOL})
+
+    def test_real_s7_reported_24_wire_types_match_cloud_product_model(self):
+        from pypopur.s7_ble_schema import S7_BLE_TYPES
+
+        # The 24 read-only report fields observed in the live BLE session.
+        # Only their IDs and codec type tags are recorded, not user values.
+        live_types = {
+            1: 1,
+            7: 2,
+            8: 2,
+            12: 2,
+            15: 2,
+            22: 4,
+            109: 4,
+            110: 1,
+            112: 1,
+            113: 1,
+            114: 1,
+            115: 1,
+            116: 2,
+            117: 1,
+            118: 1,
+            119: 1,
+            120: 1,
+            121: 1,
+            122: 1,
+            123: 1,
+            124: 1,
+            125: 5,
+            146: 2,
+            152: 2,
+        }
+        self.assertEqual(len(live_types), 24)
+        self.assertEqual({dp: int(S7_BLE_TYPES[dp]) for dp in live_types}, live_types)
+
+    async def test_same_high_level_commands_encode_on_ble_without_custom_dp_types(self):
+        from pypopur.models import NotificationSettings
+
+        fake = FakeGatt()
+        client = self.build_client(fake)
+        async with client:
+            await client.start_cleaning()
+            self.assertEqual(fake.last_written_dps, [BleDatapoint.from_value(1, DpType.BOOL, True)])
+            await client.pause_cleaning()
+            self.assertEqual(fake.last_written_dps[0].data, b"\x00")
+            await client.control_sifter("start_scoop")
+            self.assertEqual(fake.last_written_dps, [BleDatapoint.from_value(108, DpType.ENUM, 2)])
+            await client.set_machine_control("power_on")
+            self.assertEqual(fake.last_written_dps, [BleDatapoint.from_value(109, DpType.ENUM, 0)])
+            await client.zero_bin()
+            self.assertEqual(fake.last_written_dps, [BleDatapoint.from_value(107, DpType.ENUM, 1)])
+            await client.set_dustbin_open(True)
+            self.assertEqual(
+                fake.last_written_dps, [BleDatapoint.from_value(31, DpType.BOOL, True)]
+            )
+            await client.set_notifications(
+                NotificationSettings(master_enabled=True, bin_full_enabled=True)
+            )
+            self.assertEqual(len(fake.last_written_dps), 12)
+            self.assertEqual(fake.last_written_dps[0].dp_id, 112)
+            self.assertEqual(fake.last_written_dps[0].value, True)
+            self.assertEqual(fake.last_written_dps[-1].dp_id, 124)
+            self.assertEqual(fake.last_written_dps[-1].value, False)
+
+    async def test_complete_packed_setting_setters_use_raw_ble_types(self):
+        from pypopur.exceptions import ProtocolError
+        from pypopur.models import (
+            DustbinSettings,
+            KeySettings,
+            SystemSettings,
+            TimePowerSettings,
+        )
+
+        fake = FakeGatt()
+        client = self.build_client(fake)
+        async with client:
+            for dp_id, call in (
+                (102, client.set_system_settings(SystemSettings())),
+                (103, client.set_time_power(TimePowerSettings())),
+                (104, client.set_dustbin_settings(DustbinSettings())),
+                (105, client.set_key_settings(KeySettings())),
+            ):
+                await call
+                self.assertEqual(len(fake.last_written_dps), 1)
+                sent = fake.last_written_dps[0]
+                self.assertEqual(sent.dp_id, dp_id)
+                self.assertEqual(sent.dp_type, DpType.RAW)
+                self.assertGreater(len(sent.data), 0)
+
+            sent_count = len([f for f in fake.writes if f.command == DP_WRITE])
+            with self.assertRaisesRegex(ProtocolError, "DP102 is unavailable"):
+                await client.set_status_light(True)
+            with self.assertRaisesRegex(ProtocolError, "DP104 is unavailable"):
+                await client.update_dustbin_settings(cycle_count=9)
+            with self.assertRaisesRegex(ProtocolError, "DP105 is unavailable"):
+                await client.set_key_lock(0, True)
+            self.assertEqual(
+                len([f for f in fake.writes if f.command == DP_WRITE]),
+                sent_count,
+            )
+
+    async def test_ble_reads_use_same_decoded_snapshot_as_local_and_cloud(self):
+        from pypopur.models import RecentActivity
+
+        fake = FakeGatt()
+        fake.query_dps = [
+            BleDatapoint.from_value(22, DpType.ENUM, 9),
+            BleDatapoint.from_value(125, DpType.BITMAP, 0x00010000),
+            BleDatapoint.from_value(101, DpType.RAW, b"\x01\x00\x00\x00\x02"),
+            BleDatapoint.from_value(112, DpType.BOOL, True),
+        ]
+        client = self.build_client(fake)
+        async with client:
+            snapshot = await client.refresh()
+            self.assertEqual(snapshot.raw_dps[22], "cleaning_started")
+            self.assertEqual(snapshot.recent_activity, RecentActivity.CLEANING_STARTED)
+            self.assertEqual(snapshot.raw_dps[125], 0x00010000)
+            self.assertEqual(snapshot.raw_dps[101], "0100000002")
+            self.assertIsNotNone(snapshot.run_mode)
+            self.assertTrue(snapshot.notifications.master_enabled)
+            self.assertEqual(await client.read_dps({22}), {22: "cleaning_started"})
+
+
+class ThingModelBleParityTests(unittest.TestCase):
+    def test_cloud_product_model_types_work_offline(self):
+        from pypopur import PopurClient
+        from pypopur.ble_schema import ble_types_from_thing_model
+        from pypopur.sdk.thing_model import (
+            ThingSmartThingModel,
+            ThingSmartThingProperty,
+            ThingSmartThingServiceModel,
+        )
+
+        model = ThingSmartThingModel(
+            product_id="different-s7-firmware",
+            services=[
+                ThingSmartThingServiceModel(
+                    properties=[
+                        ThingSmartThingProperty(
+                            ability_id=1,
+                            code="manual_clean",
+                            access_mode="rw",
+                            type_spec={"type": "bool"},
+                        ),
+                        ThingSmartThingProperty(
+                            ability_id=108,
+                            code="valve_state",
+                            access_mode="rw",
+                            type_spec={
+                                "type": "enum",
+                                "range": ["close", "open", "start_scoop", "pause_scoop"],
+                            },
+                        ),
+                        ThingSmartThingProperty(
+                            ability_id=102,
+                            code="system_settings",
+                            access_mode="rw",
+                            type_spec={"type": "raw", "maxlen": 128},
+                        ),
+                    ]
+                )
+            ],
+        )
+        kinds, enums = ble_types_from_thing_model(model)
+        self.assertEqual(
+            kinds,
+            {
+                1: DpType.BOOL,
+                108: DpType.ENUM,
+                102: DpType.RAW,
+            },
+        )
+        self.assertEqual(
+            enums[108],
+            (
+                "close",
+                "open",
+                "start_scoop",
+                "pause_scoop",
+            ),
+        )
+        client = PopurClient.ble(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            product_id="different-s7-firmware",
+            thing_model=model,
+        )
+        self.assertEqual(client.transport._dp_types, kinds)
+        self.assertEqual(client.transport._enum_ranges, enums)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            PopurClient.ble(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                product_id="wrong-product",
+                thing_model=model,
+            )
+        with self.assertRaisesRegex(ValueError, "thing_model OR"):
+            PopurClient.ble(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                thing_model=model,
+                dp_types={1: DpType.BOOL},
+            )
+
+    def test_malformed_thing_model_rejected_before_radio_io(self):
+        from pypopur.ble_schema import ble_types_from_thing_model
+        from pypopur.sdk.thing_model import (
+            ThingSmartThingModel,
+            ThingSmartThingProperty,
+            ThingSmartThingServiceModel,
+        )
+
+        for bad_spec in (
+            {"type": "enum", "range": ["one", "one"]},
+            {"type": "enum", "range": []},
+            {"type": "unknown"},
+            {"type": []},
+        ):
+            with self.subTest(spec=bad_spec):
+                model = ThingSmartThingModel(
+                    services=[
+                        ThingSmartThingServiceModel(
+                            properties=[ThingSmartThingProperty(ability_id=108, type_spec=bad_spec)]
+                        )
+                    ]
+                )
+                with self.assertRaises(BleProtocolError):
+                    ble_types_from_thing_model(model)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from .ble_protocol import DpType
 from .dps import (
@@ -36,6 +36,9 @@ from .models import (
 )
 from .sdk.schema import SchemaBean
 from .transport import PopurTransport
+
+if TYPE_CHECKING:
+    from .sdk.thing_model import ThingSmartThingModel
 
 
 class PopurClient:
@@ -79,10 +82,12 @@ class PopurClient:
         device_uuid: str,
         device_id: str,
         device_mac: str | None = None,
+        product_id: str | None = None,
         scan_timeout: float = 15.0,
         dp_types: Mapping[int, DpType] | None = None,
         enum_ranges: Mapping[int, Sequence[str]] | None = None,
         product_schema: Mapping[str, SchemaBean] | None = None,
+        thing_model: ThingSmartThingModel | None = None,
         beacon_key: bytes | None = None,
         secret_key: str | None = None,
         new_security: bool | None = None,
@@ -93,9 +98,29 @@ class PopurClient:
         Verified on a real S7 running 3.0.30 in Wi-Fi-offline fallback,
         including encrypted auth, datapoint read, no-op write, and reconnect.
         The separate board-to-board radio is not this GATT interface.
+        With no explicit schema, use the bundled, owner-verified product
+        model for S7 63mvaowa9snym978 (56 datapoint definitions). A different
+        explicit product_id requires a caller-supplied schema or DP types.
         This constructor performs no I/O, pairing or cloud activation.
         """
         from .ble import BleTuyaTransport
+        from .ble_schema import ble_types_from_thing_model
+        from .s7_ble_schema import S7_PRODUCT_ID, s7_ble_schema
+
+        if thing_model is not None:
+            if product_schema is not None or dp_types is not None or enum_ranges is not None:
+                raise ValueError("provide thing_model OR product_schema/DP types, not both")
+            if product_id is not None and product_id != thing_model.product_id:
+                raise ValueError("thing_model product ID does not match BLE product_id")
+            dp_types, enum_ranges = ble_types_from_thing_model(thing_model)
+
+        if (
+            product_schema is None
+            and dp_types is None
+            and enum_ranges is None
+            and (product_id is None or product_id == S7_PRODUCT_ID)
+        ):
+            dp_types, enum_ranges = s7_ble_schema()
 
         return cls(
             BleTuyaTransport(
