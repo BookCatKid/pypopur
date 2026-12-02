@@ -42,7 +42,9 @@ from pypopur.ble_protocol import (
     session_key,
     unpack_varint,
 )
+from pypopur.ble_schema import ble_types_from_schema
 from pypopur.exceptions import HandshakeError, TransportError
+from pypopur.sdk.schema import SchemaBean
 
 KEY = "0123456789abcdef"
 RAND6 = b"ABCDEF"
@@ -60,14 +62,20 @@ class FakeServices(list):
 class FakeGatt:
     """Exact peer-side handshake, no caller implementation reuse for CRC/code layout."""
 
-    def __init__(self, *, bound: bool = True, valid_service: bool = True):
+    def __init__(self, *, bound: bool = True, valid_service: bool = True, auth_flags: int = 0):
         self.services = FakeServices(valid=valid_service)
         self.assembler = FragmentAssembler()
         self.connected = False
         self._callback = None
         self.seq = 100
         self.info_bound = bound
+        self.auth_flags = auth_flags
         self.writes: list[BleFrame] = []
+        self.last_written_dps: list[BleDatapoint] = []
+        self.query_dps: list[BleDatapoint] = [
+            BleDatapoint.from_value(1, DpType.BOOL, True),
+            BleDatapoint.from_value(25, DpType.VALUE, 256),
+        ]
         self.last_type: int | None = None
 
     async def connect(self):
@@ -101,25 +109,21 @@ class FakeGatt:
         if incoming.command == DEVICE_INFO:
             assert incoming.payload == b"\x00\x14"
             # firmware v4 response: firmwareVer2, protocol(4,2), flags, bound, rand6
-            data = b"\x00\x00\x04\x02\x00" + bytes([int(self.info_bound)]) + RAND6
+            data = b"\x00\x00\x04\x02" + bytes([self.auth_flags, int(self.info_bound)]) + RAND6
             self._notify(DEVICE_INFO, data, acknowledgement=incoming.sequence, login=True)
         elif incoming.command == PAIR:
             assert len(incoming.payload) == 44
             self._notify(PAIR, b"\x02", acknowledgement=incoming.sequence)
         elif incoming.command == STATE_QUERY:
             assert incoming.payload == b""
-            data = b"\x00\x00\x00\x00\x01\x80\x00" + encode_klv(
-                [
-                    BleDatapoint.from_value(1, DpType.BOOL, True),
-                    BleDatapoint.from_value(25, DpType.VALUE, 256),
-                ]
-            )
+            data = b"\x00\x00\x00\x00\x01\x80\x00" + encode_klv(self.query_dps)
             self._notify(DP_REPORT_V4, data)
         elif incoming.command == DP_WRITE:
             assert incoming.payload[0] == 0
             dp_seq = int.from_bytes(incoming.payload[1:5], "big")
             assert dp_seq == incoming.sequence
-            assert decode_klv(incoming.payload[5:])
+            self.last_written_dps = decode_klv(incoming.payload[5:])
+            assert self.last_written_dps
             self._notify(
                 DP_WRITE, incoming.payload[:5] + b"\x00", acknowledgement=incoming.sequence
             )
@@ -238,11 +242,65 @@ class WireTests(unittest.TestCase):
             decode_klv(b"\x01\x02\x00\x10\x00")
 
 
+class SchemaTests(unittest.TestCase):
+    def test_product_schema_parity_with_android_dps_parse_helper(self):
+        schema = {
+            "101": SchemaBean(id="101", type="raw", mode="rw"),
+            "103": SchemaBean(id="103", type="obj", schema_type="bool", property='{"type":"bool"}'),
+            "108": SchemaBean(
+                id="108",
+                type="obj",
+                schema_type="enum",
+                property='{"type":"enum","range":["open","close","start_scoop","pause_scoop"]}',
+            ),
+            "109": SchemaBean(
+                id="109", type="obj", schema_type="value", property='{"type":"value"}'
+            ),
+        }
+        types, ranges = ble_types_from_schema(schema)
+        self.assertEqual(
+            types, {101: DpType.RAW, 103: DpType.BOOL, 108: DpType.ENUM, 109: DpType.VALUE}
+        )
+        self.assertEqual(ranges, {108: ("open", "close", "start_scoop", "pause_scoop")})
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            product_schema=schema,
+        )
+        self.assertEqual(transport._dp_types, types)
+        self.assertEqual(transport._enum_ranges, ranges)
+
+    def test_schema_errors_fail_before_bluetooth_io(self):
+        schema = {
+            "1": SchemaBean(
+                id="1", type="obj", schema_type="enum", property='{"type":"enum","range":["a","a"]}'
+            )
+        }
+        with self.assertRaisesRegex(BleProtocolError, "ordered enum"):
+            ble_types_from_schema(schema)
+        schema["1"].property = '{"type":"bool","range":["a"]}'
+        with self.assertRaisesRegex(BleProtocolError, "inconsistent"):
+            ble_types_from_schema(schema)
+        with self.assertRaisesRegex(ValueError, "product_schema OR"):
+            BleTuyaTransport(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                product_schema={},
+                dp_types={},
+            )
+
+
 class BleTransportTests(unittest.IsolatedAsyncioTestCase):
     def test_public_factory_does_not_connect_or_activate(self):
         from pypopur import PopurClient
 
-        client = PopurClient.ble("fake-address", KEY)
+        client = PopurClient.ble(
+            "fake-address", KEY, device_uuid="0123456789abcdef", device_id="a" * 22
+        )
         self.assertIsInstance(client.transport, BleTuyaTransport)
         self.assertFalse(client.transport.connected)
 
@@ -251,6 +309,8 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         transport = BleTuyaTransport(
             "fake-address",
             KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
             dp_types={1: DpType.BOOL},
             gatt_factory=lambda address, timeout: fake,
         )
@@ -258,19 +318,20 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transport.read_dps({25}), {25: 256})
         await transport.write_dps({1: False})
         self.assertEqual(
-            [f.command for f in fake.writes], [DEVICE_INFO, STATE_QUERY, STATE_QUERY, DP_WRITE]
+            [f.command for f in fake.writes],
+            [DEVICE_INFO, PAIR, STATE_QUERY, STATE_QUERY, DP_WRITE],
         )
         self.assertEqual(fake.last_type, FLAG_SESSION)
         await transport.close()
         self.assertFalse(fake.connected)
 
-    async def test_optional_existing_bound_pair_ack(self):
+    async def test_required_existing_bound_pair_ack(self):
         fake = FakeGatt()
         transport = BleTuyaTransport(
             "fake-address",
             KEY,
-            ble_device_id="0123456789abcdef",
-            virtual_id="a" * 22,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
             gatt_factory=lambda address, timeout: fake,
         )
         await transport.connect()
@@ -282,8 +343,8 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         transport = BleTuyaTransport(
             "fake-address",
             KEY,
-            ble_device_id="0123456789abcdef",
-            virtual_id="a" * 22,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
             gatt_factory=lambda address, timeout: fake,
         )
         with self.assertRaisesRegex(HandshakeError, "unbound"):
@@ -291,20 +352,82 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.command for f in fake.writes], [DEVICE_INFO])
         self.assertFalse(fake.connected)
 
+    async def test_advanced_ble_authentication_is_explicitly_rejected(self):
+        for flags in (0x02, 0x08, 0x0A):
+            fake = FakeGatt(auth_flags=flags)
+            transport = BleTuyaTransport(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                gatt_factory=lambda address, timeout, peer=fake: peer,
+            )
+            with self.assertRaisesRegex(HandshakeError, "advanced BLE authentication"):
+                await transport.connect()
+            self.assertEqual([f.command for f in fake.writes], [DEVICE_INFO])
+            self.assertFalse(fake.connected)
+
     async def test_require_fd50_service(self):
         fake = FakeGatt(valid_service=False)
         transport = BleTuyaTransport(
-            "fake-address", KEY, gatt_factory=lambda address, timeout: fake
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
         )
         with self.assertRaisesRegex(TransportError, "FD50"):
             await transport.connect()
         self.assertEqual(fake.writes, [])
         self.assertFalse(fake.connected)
 
+    async def test_exact_ordered_enum_schema_roundtrip(self):
+        fake = FakeGatt()
+        fake.query_dps = [
+            BleDatapoint.from_value(108, DpType.ENUM, 2),
+            BleDatapoint.from_value(101, DpType.RAW, b"\x00\xa1\xff"),
+        ]
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            dp_types={108: DpType.ENUM, 101: DpType.RAW},
+            enum_ranges={108: ["open", "close", "start_scoop", "pause_scoop"]},
+            gatt_factory=lambda address, timeout: fake,
+        )
+        self.assertEqual(await transport.read_dps(), {108: "start_scoop", 101: "00a1ff"})
+        await transport.write_dps({108: "pause_scoop", 101: "0123ab"})
+        self.assertEqual(
+            fake.last_written_dps,
+            [
+                BleDatapoint.from_value(108, DpType.ENUM, 3),
+                BleDatapoint.from_value(101, DpType.RAW, b"\x01\x23\xab"),
+            ],
+        )
+        with self.assertRaisesRegex(BleProtocolError, "absent from supplied product schema"):
+            await transport.write_dps({108: "start_Scoop"})
+        await transport.close()
+
+    def test_enum_range_requires_exact_schema(self):
+        with self.assertRaisesRegex(ValueError, "ordered, unique"):
+            BleTuyaTransport(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                dp_types={108: DpType.ENUM},
+                enum_ranges={108: ["open", "open"]},
+            )
+
     async def test_refuse_unsupported_write_without_io(self):
         fake = FakeGatt()
         transport = BleTuyaTransport(
-            "fake-address", KEY, gatt_factory=lambda address, timeout: fake
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
         )
         with self.assertRaisesRegex(BleProtocolError, "exact BLE type"):
             await transport.write_dps({108: "start_scoop"})

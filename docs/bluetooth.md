@@ -28,15 +28,17 @@ from pypopur import PopurClient, DpType
 
 client = PopurClient.ble(
     "YOUR-BLE-ADDRESS", "your-local-key",
-    dp_types={1: DpType.BOOL},
+    device_uuid="YOUR-DEVICE-UUID",   # 16 ASCII bytes
+    device_id="YOUR-CLOUD-DEVICE-ID", # 22 ASCII bytes
+    dp_types={1: DpType.BOOL},   # or use product_schema=verified_schema_map
 )
 async with client:
     print(await client.read_dps())
 ```
 
-The transport never configures Wi-Fi, uses cloud APIs, unbinds, resets or activates a device. An optional **already-bound** session acknowledgement can use `ble_device_id` (16 ASCII bytes) and `virtual_id` (22 ASCII bytes) from the same owned device. It refuses that command when device-info reports unbound. These identity fields are not interchangeable with the 22-character cloud dev ID.
+The transport never configures Wi-Fi, uses cloud APIs, unbinds, resets or activates a device. The existing-bound session handshake **requires** both `device_uuid` (16 ASCII bytes) and `device_id` (22 ASCII bytes) for the same owned device; the firmware only enters `BONDING_CONN` after accepting `PAIR` on an already-bound device (result `2`). The code refuses it when device-info reports unbound. These values cannot be interchanged. The Android SDK's `DeviceInfoRep` flag bits 1 and 3 also indicate advanced certificate/server authentication; that protocol is not implemented, and the transport rejects such devices instead of guessing credentials.
 
-DP writes require explicit BLE type information. S7's LAN enum strings are **not** necessarily the numeric values used in BLE enum KLV; do not guess mapping. The simulation tests verify the packet codec and an independent fake peer, **not live S7 compatibility**.
+DP writes require explicit BLE type information. The official app's `DpsParseHelper` and `bbdbqqd` translate string enums to their **index in the ordered ThingClips product schema**. If an existing verified `SchemaBean` map is available (e.g. from `DevUtil.get_schema_bean`), pass `product_schema=that_schema_map` instead of setting `dp_types`/`enum_ranges` separately. This is a local conversion; no account/device lookup is performed. An unknown range is rejected rather than guessed. Raw DPs use compact hexadecimal strings, consistent with the Android SDK. The tests verify this translation against a simulated peer, **not live S7 compatibility**.
 
 ## Remaining reverse engineering
 
@@ -45,4 +47,4 @@ DP writes require explicit BLE type information. S7's LAN enum strings are **not
 3. Reverse the Popur-specific DP type/enum mapping and whether a 2.1.0 SDK v4 frame is accepted in its current activated state.
 4. If Tuya GATT control is absent, trace the MCU OTA's `AT+SEND`/`OK+RX` parser and commands for the distinct inter-board BLE path.
 
-A device that has never been cloud activated is **not supported** by this draft. That remains a separate firmware/provisioning investigation.
+Initial pairing and activation of an unbound device are deliberately **out of scope** and are not being implemented.

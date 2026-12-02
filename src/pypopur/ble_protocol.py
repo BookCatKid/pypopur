@@ -103,9 +103,19 @@ class BleDatapoint:
                 raise BleProtocolError("ENUM/BITMAP datapoint requires numeric schema value")
             data = value.to_bytes(1 if dp_type == DpType.ENUM else 4, "big")
         else:
-            if not isinstance(value, bytes):
-                raise BleProtocolError("RAW datapoint requires bytes")
-            data = value
+            if isinstance(value, str):
+                # Android DpsParseHelper calls HexUtil.hexStringToBytes
+                # for schema type raw. LAN-level packed setters send hex.
+                try:
+                    data = bytes.fromhex(value)
+                except ValueError as exc:
+                    raise BleProtocolError("RAW datapoint must be hexadecimal") from exc
+                if not value or any(c.isspace() for c in value):
+                    raise BleProtocolError("RAW datapoint must be compact hexadecimal")
+            elif isinstance(value, bytes):
+                data = value
+            else:
+                raise BleProtocolError("RAW datapoint requires bytes or hexadecimal string")
         return cls(dp_id, dp_type, data)
 
 

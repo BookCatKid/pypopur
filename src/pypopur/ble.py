@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import struct
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
 from .ble_protocol import (
@@ -40,7 +40,9 @@ from .ble_protocol import (
     login_key,
     session_key,
 )
+from .ble_schema import ble_types_from_schema
 from .exceptions import HandshakeError, TransportDependencyMissing, TransportError
+from .sdk.schema import SchemaBean
 from .transport import PopurTransport
 
 
@@ -59,10 +61,12 @@ class BleTuyaTransport(PopurTransport):
 
     address: BLE address or macOS CoreBluetooth device UUID.
     local_key: existing, user-owned 16-character Tuya local key.
-    ble_device_id and virtual_id: optional 16/22-byte bound identities.
-    If both are given, send the already-bound PAIR acknowledgement (status 2).
+    device_uuid and device_id: 16/22-character identifiers of the already-bound
+    device, needed for the firmware's PAIR command to enter BONDING_CONN.
+    The 16-character UUID is not the 22-character cloud device ID.
     An unbound device is NEVER paired or activated by this implementation.
-    Explicit dp_types are required to write; no enum-string guessing.
+    Explicit dp_types are required to write; enum_ranges must be the exact
+    ordered range from the product's ThingClips device schema (not a guess).
     """
 
     def __init__(
@@ -70,9 +74,11 @@ class BleTuyaTransport(PopurTransport):
         address: str,
         local_key: str,
         *,
-        ble_device_id: str | None = None,
-        virtual_id: str | None = None,
+        device_uuid: str,
+        device_id: str,
         dp_types: Mapping[int, DpType] | None = None,
+        enum_ranges: Mapping[int, Sequence[str]] | None = None,
+        product_schema: Mapping[str, SchemaBean] | None = None,
         timeout: float = 7.0,
         fragment_size: int = DEFAULT_FRAGMENT_SIZE,
         gatt_factory: Callable[[str, float], Any] = _default_gatt_client,
@@ -80,22 +86,35 @@ class BleTuyaTransport(PopurTransport):
         if not address:
             raise ValueError("BLE address must not be empty")
         login_key(local_key)
-        if (ble_device_id is None) != (virtual_id is None):
-            raise ValueError("ble_device_id and virtual_id must be given together")
-        if ble_device_id is not None and (
-            len(ble_device_id) != 16
-            or len(virtual_id or "") != 22
-            or not ble_device_id.isascii()
-            or not (virtual_id or "").isascii()
+        if (
+            len(device_uuid) != 16
+            or len(device_id) != 22
+            or not device_uuid.isascii()
+            or not device_id.isascii()
         ):
-            raise ValueError("bound BLE identities must be ASCII, 16 and 22 bytes")
+            raise ValueError("bound BLE UUID and device ID must be ASCII, 16 and 22 characters")
         if timeout <= 0 or not 5 <= fragment_size <= 247:
             raise ValueError("invalid BLE timeout or fragment size")
         self.address = address
         self._local_key = local_key
-        self._ble_device_id = ble_device_id
-        self._virtual_id = virtual_id
+        self._device_uuid = device_uuid
+        self._device_id = device_id
+        if product_schema is not None:
+            if dp_types is not None or enum_ranges is not None:
+                raise ValueError("provide product_schema OR dp_types/enum_ranges, not both")
+            dp_types, enum_ranges = ble_types_from_schema(product_schema)
         self._dp_types = dict(dp_types or {})
+        self._enum_ranges = {
+            int(dp_id): tuple(values) for dp_id, values in (enum_ranges or {}).items()
+        }
+        for dp_id, choices in self._enum_ranges.items():
+            if (
+                self._dp_types.get(dp_id) != DpType.ENUM
+                or not 1 <= len(choices) <= 256
+                or not all(isinstance(x, str) and x for x in choices)
+                or len(set(choices)) != len(choices)
+            ):
+                raise ValueError("BLE enum range must be an ordered, unique product-schema enum")
         self._timeout = timeout
         self._fragment_size = fragment_size
         self._gatt_factory = gatt_factory
@@ -147,16 +166,25 @@ class BleTuyaTransport(PopurTransport):
                     raise HandshakeError(
                         "BLE device is unbound; refusing to initiate device activation"
                     )
-                self._session_key = session_key(self._local_key, info[6:12])
-                if self._ble_device_id is not None:
-                    pair_data = (
-                        self._ble_device_id.encode("ascii")
-                        + self._local_key[:6].encode("ascii")
-                        + (self._virtual_id or "").encode("ascii")
+                # Android DeviceInfoRep.parseRep: bits 1 and 3 signal
+                # advanced BLE certificate/server authentication. Those
+                # modes involve SecurityAuth1/2/3, NOT the classic key flow.
+                if info[4] & 0x0A:
+                    raise HandshakeError(
+                        "device requires advanced BLE authentication not implemented here"
                     )
-                    pair = await self._request(PAIR, pair_data)
-                    if len(pair.payload) != 1 or pair.payload[0] != 2:
-                        raise HandshakeError("already-bound BLE session not acknowledged")
+                self._session_key = session_key(self._local_key, info[6:12])
+                # Firmware tuya_ble_handle_pair_req only transitions to
+                # BONDING_CONN after matching auth_settings.device_id (16-byte
+                # UUID). It returns status 2 for an already-bound device.
+                pair_data = (
+                    self._device_uuid.encode("ascii")
+                    + self._local_key[:6].encode("ascii")
+                    + self._device_id.encode("ascii")
+                )
+                pair = await self._request(PAIR, pair_data)
+                if len(pair.payload) != 1 or pair.payload[0] != 2:
+                    raise HandshakeError("already-bound BLE session not acknowledged")
                 self._connected = True
             except BaseException:
                 await self._disconnect()
@@ -310,7 +338,17 @@ class BleTuyaTransport(PopurTransport):
             await asyncio.sleep(0.15)
             if self.last_protocol_error is not None:
                 raise self.last_protocol_error
-            snapshot = {dp_id: dp.value for dp_id, dp in self._dps.items()}
+            snapshot: dict[int, Any] = {}
+            for dp_id, dp in self._dps.items():
+                value = dp.value
+                if dp.dp_type == DpType.RAW:
+                    value = dp.data.hex()  # Android's HexUtil uses lowercase hex
+                elif dp.dp_type == DpType.ENUM and dp_id in self._enum_ranges:
+                    choices = self._enum_ranges[dp_id]
+                    if not 0 <= value < len(choices):
+                        raise BleProtocolError(f"DP{dp_id}: enum index outside device schema")
+                    value = choices[value]
+                snapshot[dp_id] = value
             if ids is not None:
                 wanted = set(ids)
                 snapshot = {dp_id: value for dp_id, value in snapshot.items() if dp_id in wanted}
@@ -329,6 +367,13 @@ class BleTuyaTransport(PopurTransport):
                     raise BleProtocolError("BLE datapoint identity/type mismatch")
                 dps.append(value)
             else:
+                if dp_type == DpType.ENUM and isinstance(value, str):
+                    choices = self._enum_ranges.get(dp_id)
+                    if not choices or value not in choices:
+                        raise BleProtocolError(
+                            f"DP{dp_id}: enum string absent from supplied product schema"
+                        )
+                    value = choices.index(value)
                 dps.append(BleDatapoint.from_value(dp_id, dp_type, value))
         await self.connect()
         async with self._io_lock:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Self
 
@@ -34,6 +34,7 @@ from .models import (
     SystemSettings,
     TimePowerSettings,
 )
+from .sdk.schema import SchemaBean
 from .transport import PopurTransport
 
 
@@ -75,9 +76,11 @@ class PopurClient:
         address: str,
         local_key: str,
         *,
-        ble_device_id: str | None = None,
-        virtual_id: str | None = None,
+        device_uuid: str,
+        device_id: str,
         dp_types: Mapping[int, DpType] | None = None,
+        enum_ranges: Mapping[int, Sequence[str]] | None = None,
+        product_schema: Mapping[str, SchemaBean] | None = None,
         timeout: float = 7.0,
     ) -> PopurClient:
         """Experimental Tuya BLE-v4 transport for an already-bound device.
@@ -92,9 +95,11 @@ class PopurClient:
             BleTuyaTransport(
                 address,
                 local_key,
-                ble_device_id=ble_device_id,
-                virtual_id=virtual_id,
+                device_uuid=device_uuid,
+                device_id=device_id,
                 dp_types=dp_types,
+                enum_ranges=enum_ranges,
+                product_schema=product_schema,
                 timeout=timeout,
             )
         )
