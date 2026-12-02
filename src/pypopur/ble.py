@@ -21,6 +21,8 @@ from .ble_protocol import (
     DP_REPORT_WITH_TIME_V4,
     DP_WRITE,
     FLAG_LOGIN,
+    FLAG_NEW_LOGIN,
+    FLAG_NEW_SESSION,
     FLAG_SESSION,
     PAIR,
     STATE_QUERY,
@@ -32,18 +34,50 @@ from .ble_protocol import (
     BleProtocolError,
     DpType,
     FragmentAssembler,
+    decode_dp_write_ack,
     decode_frame,
     decode_report,
     dp_write_payload,
+    encode_device_uuid,
     encode_frame,
     fragment,
     login_key,
+    new_login_key,
+    new_session_key,
     session_key,
 )
 from .ble_schema import ble_types_from_schema
 from .exceptions import HandshakeError, TransportDependencyMissing, TransportError
 from .sdk.schema import SchemaBean
 from .transport import PopurTransport
+
+
+async def discover_tuya_ble(timeout: float = 10.0) -> list[tuple[str, str]]:
+    """Scan using Bleak for candidate Tuya peripherals; never connects or activates.
+
+    Addresses are MACs on BlueZ/Windows and CoreBluetooth identifiers on macOS.
+    This is not S7-specific identification: other Tuya products can match.
+    """
+    if timeout <= 0:
+        raise ValueError("BLE scan timeout must be positive")
+    try:
+        from bleak import BleakScanner
+    except ImportError as exc:
+        raise TransportDependencyMissing(
+            "Bluetooth discovery requires optional pypopur[bluetooth] dependency"
+        ) from exc
+
+    advertisements = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    candidates = []
+    for device, adv in advertisements.values():
+        services = {str(uuid).lower() for uuid in adv.service_uuids}
+        if (
+            TUYA_BLE_SERVICE in services
+            or "000001a2-0000-1000-8000-00805f9b34fb" in services
+            or 0x07D0 in adv.manufacturer_data
+        ):
+            candidates.append((device.address, adv.local_name or device.name or ""))
+    return sorted(candidates)
 
 
 def _default_gatt_client(address: str, timeout: float) -> Any:
@@ -61,9 +95,9 @@ class BleTuyaTransport(PopurTransport):
 
     address: BLE address or macOS CoreBluetooth device UUID.
     local_key: existing, user-owned 16-character Tuya local key.
-    device_uuid and device_id: 16/22-character identifiers of the already-bound
-    device, needed for the firmware's PAIR command to enter BONDING_CONN.
-    The 16-character UUID is not the 22-character cloud device ID.
+    device_uuid: Tuya UUID (ordinary ASCII or 20-character encoded format).
+    device_id: cloud identity of the already-bound device, up to 22 bytes.
+    They are different identifiers used in the authenticated PAIR request.
     An unbound device is NEVER paired or activated by this implementation.
     Explicit dp_types are required to write; enum_ranges must be the exact
     ordered range from the product's ThingClips device schema (not a guess).
@@ -79,6 +113,9 @@ class BleTuyaTransport(PopurTransport):
         dp_types: Mapping[int, DpType] | None = None,
         enum_ranges: Mapping[int, Sequence[str]] | None = None,
         product_schema: Mapping[str, SchemaBean] | None = None,
+        beacon_key: bytes | None = None,
+        secret_key: str | None = None,
+        new_security: bool = False,
         timeout: float = 7.0,
         fragment_size: int = DEFAULT_FRAGMENT_SIZE,
         gatt_factory: Callable[[str, float], Any] = _default_gatt_client,
@@ -86,19 +123,34 @@ class BleTuyaTransport(PopurTransport):
         if not address:
             raise ValueError("BLE address must not be empty")
         login_key(local_key)
-        if (
-            len(device_uuid) != 16
-            or len(device_id) != 22
-            or not device_uuid.isascii()
-            or not device_id.isascii()
-        ):
-            raise ValueError("bound BLE UUID and device ID must be ASCII, 16 and 22 characters")
+        try:
+            uuid_bytes = encode_device_uuid(device_uuid)
+        except BleProtocolError as exc:
+            raise ValueError(str(exc)) from exc
+        if not device_id or len(device_id) > 22 or not device_id.isascii():
+            raise ValueError("bound BLE cloud device ID must be 1–22 ASCII characters")
+        if beacon_key is not None and len(beacon_key) != 16:
+            raise ValueError("Tuya BLE beacon key must be exactly 16 bytes")
+        if new_security:
+            if secret_key is None:
+                raise ValueError("new-security BLE requires the device's existing secret key")
+            new_login_key(local_key, secret_key)
         if timeout <= 0 or not 5 <= fragment_size <= 247:
             raise ValueError("invalid BLE timeout or fragment size")
         self.address = address
         self._local_key = local_key
-        self._device_uuid = device_uuid
+        self._device_uuid = uuid_bytes
         self._device_id = device_id
+        self._beacon_key = beacon_key
+        self._secret_key = secret_key
+        self._new_security = new_security
+        self._login_key = (
+            new_login_key(local_key, secret_key)
+            if new_security and secret_key is not None
+            else login_key(local_key)
+        )
+        self._login_flag = FLAG_NEW_LOGIN if new_security else FLAG_LOGIN
+        self._session_flag = FLAG_NEW_SESSION if new_security else FLAG_SESSION
         if product_schema is not None:
             if dp_types is not None or enum_ranges is not None:
                 raise ValueError("provide product_schema OR dp_types/enum_ranges, not both")
@@ -117,12 +169,15 @@ class BleTuyaTransport(PopurTransport):
                 raise ValueError("BLE enum range must be an ordered, unique product-schema enum")
         self._timeout = timeout
         self._fragment_size = fragment_size
+        self._requested_fragment_size = fragment_size
+        self._write_with_response = True
         self._gatt_factory = gatt_factory
         self._gatt: Any = None
         self._connected = False
         self._session_key: bytes | None = None
         self._assembler = FragmentAssembler()
         self._sequence = 0
+        self._dp_sequence = 0
         self._requests: dict[int, asyncio.Future[BleFrame]] = {}
         self._dps: dict[int, BleDatapoint] = {}
         self._dp_event = asyncio.Event()
@@ -132,12 +187,19 @@ class BleTuyaTransport(PopurTransport):
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        return (
+            self._connected
+            and self._gatt is not None
+            and bool(getattr(self._gatt, "is_connected", True))
+        )
 
     async def connect(self) -> None:
         async with self._io_lock:
-            if self._connected:
+            if self.connected:
                 return
+            if self._gatt is not None:
+                await self._disconnect()
+            self._fragment_size = self._requested_fragment_size
             self._session_key = None
             self._assembler.reset()
             self.last_protocol_error = None
@@ -145,14 +207,25 @@ class BleTuyaTransport(PopurTransport):
             self._gatt = client
             try:
                 await client.connect()
+                # Bleak exposes the negotiated ATT MTU on supported backends.
+                if self._fragment_size == DEFAULT_FRAGMENT_SIZE:
+                    mtu = getattr(client, "mtu_size", 23)
+                    if isinstance(mtu, int) and mtu > 23:
+                        self._fragment_size = min(244, mtu - 3)
                 services = client.services
                 if not any(str(service.uuid).lower() == TUYA_BLE_SERVICE for service in services):
                     raise TransportError("BLE peripheral does not expose Tuya FD50")
-                if (
-                    services.get_characteristic(TUYA_BLE_WRITE) is None
-                    or services.get_characteristic(TUYA_BLE_NOTIFY) is None
-                ):
+                write_char = services.get_characteristic(TUYA_BLE_WRITE)
+                if write_char is None or services.get_characteristic(TUYA_BLE_NOTIFY) is None:
                     raise TransportError("BLE peripheral lacks Tuya v4 GATT characteristics")
+                properties = getattr(write_char, "properties", ())
+                if properties:
+                    if "write" in properties:
+                        self._write_with_response = True
+                    elif "write-without-response" in properties:
+                        self._write_with_response = False
+                    else:
+                        raise TransportError("BLE characteristic cannot be written")
                 await client.start_notify(TUYA_BLE_NOTIFY, self._on_notification)
                 # v4 dev_info payload MUST be two bytes: firmware disconnects otherwise.
                 info = (
@@ -166,25 +239,36 @@ class BleTuyaTransport(PopurTransport):
                     raise HandshakeError(
                         "BLE device is unbound; refusing to initiate device activation"
                     )
-                # Android DeviceInfoRep.parseRep: bits 1 and 3 signal
-                # advanced BLE certificate/server authentication. Those
-                # modes involve SecurityAuth1/2/3, NOT the classic key flow.
-                if info[4] & 0x0A:
-                    raise HandshakeError(
-                        "device requires advanced BLE authentication not implemented here"
-                    )
-                self._session_key = session_key(self._local_key, info[6:12])
-                # Firmware tuya_ble_handle_pair_req only transitions to
-                # BONDING_CONN after matching auth_settings.device_id (16-byte
-                # UUID). It returns status 2 for an already-bound device.
-                pair_data = (
-                    self._device_uuid.encode("ascii")
-                    + self._local_key[:6].encode("ascii")
-                    + self._device_id.encode("ascii")
+                # The app uses the server-assisted certificate exchange only
+                # when both flags are set in an already-bound connection.
+                if info[4] & 0x0A == 0x0A:
+                    raise HandshakeError("device requires server-assisted BLE authentication")
+                if info[4] & 0x10 and self._beacon_key is None:
+                    raise HandshakeError("device requires its existing BLE beacon key")
+                self._session_key = (
+                    new_session_key(self._local_key, self._secret_key, info[6:12])
+                    if self._new_security and self._secret_key is not None
+                    else session_key(self._local_key, info[6:12])
                 )
+                # Mirror the actual already-bound P4 PAIR payload. The extra
+                # beacon-length and app flag bytes were missing in the draft.
+                pair_data = (
+                    self._device_uuid
+                    + self._local_key[:6].encode("ascii")
+                    + self._device_id.encode("ascii").ljust(22, b"\0")
+                    + (bytes([16]) + self._beacon_key if self._beacon_key else b"\0")
+                    + b"\x01"
+                )
+                if self._new_security and self._secret_key is not None:
+                    pair_data += self._local_key.encode("ascii") + self._secret_key.encode("ascii")
+                    pair_data += b"\0" * 4
+                if info[3] >= 8:
+                    # For 4.8+, no structured-DP request and no mesh node ID.
+                    pair_data += b"\0\0\0"
                 pair = await self._request(PAIR, pair_data)
-                if len(pair.payload) != 1 or pair.payload[0] != 2:
+                if len(pair.payload) != 1 or pair.payload[0] not in (0, 2):
                     raise HandshakeError("already-bound BLE session not acknowledged")
+                self._dp_sequence = 0
                 self._connected = True
             except BaseException:
                 await self._disconnect()
@@ -198,6 +282,7 @@ class BleTuyaTransport(PopurTransport):
         client, self._gatt = self._gatt, None
         self._connected = False
         self._session_key = None
+        self._dp_sequence = 0
         self._assembler.reset()
         self._dps.clear()
         self._dp_event.clear()
@@ -219,6 +304,10 @@ class BleTuyaTransport(PopurTransport):
         self._sequence = self._sequence % 0xFFFFFFFF + 1
         return self._sequence
 
+    def _next_dp_sequence(self) -> int:
+        self._dp_sequence = self._dp_sequence % 0xFFFFFFFF + 1
+        return self._dp_sequence
+
     async def _write_frame(
         self,
         sequence: int,
@@ -230,17 +319,20 @@ class BleTuyaTransport(PopurTransport):
     ) -> None:
         if self._gatt is None:
             raise TransportError("BLE GATT is disconnected")
-        key = login_key(self._local_key) if login else self._session_key
+        key = self._login_key if login else self._session_key
         if key is None:
             raise HandshakeError("BLE session key unavailable")
         frame = encode_frame(
             BleFrame(sequence, acknowledgement, command, payload),
             key,
-            flag=FLAG_LOGIN if login else FLAG_SESSION,
+            flag=self._login_flag if login else self._session_flag,
             iv=secrets.token_bytes(16),
         )
-        for packet in fragment(frame, mtu=self._fragment_size, sequence=sequence):
-            await self._gatt.write_gatt_char(TUYA_BLE_WRITE, packet, response=False)
+        for packet in fragment(frame, mtu=self._fragment_size):
+            # Tuya's normal XRequest uses characteristic writes *with* response.
+            await self._gatt.write_gatt_char(
+                TUYA_BLE_WRITE, packet, response=self._write_with_response
+            )
 
     async def _send(
         self,
@@ -282,10 +374,10 @@ class BleTuyaTransport(PopurTransport):
                 return
             flag = complete[0]
             key = (
-                login_key(self._local_key)
-                if flag == FLAG_LOGIN
+                self._login_key
+                if flag == self._login_flag
                 else self._session_key
-                if flag == FLAG_SESSION
+                if flag == self._session_flag
                 else None
             )
             if key is None:
@@ -377,13 +469,10 @@ class BleTuyaTransport(PopurTransport):
                 dps.append(BleDatapoint.from_value(dp_id, dp_type, value))
         await self.connect()
         async with self._io_lock:
-            # Build DP write's transaction SN under the same send lock as its
-            # BLE frame; unsolicited report ACKs can otherwise advance the SN.
-            response = await self._request(DP_WRITE, lambda seq: dp_write_payload(seq, dps))
-            if (
-                len(response.payload) != 6
-                or response.payload[0] != 0
-                or int.from_bytes(response.payload[1:5], "big") != response.acknowledgement
-                or response.payload[5] != 0
-            ):
-                raise TransportError("BLE datapoint write was rejected")
+            # The DP transaction counter is separate from the BLE frame SN.
+            dp_seq = self._next_dp_sequence()
+            response = await self._request(DP_WRITE, dp_write_payload(dp_seq, dps))
+            try:
+                decode_dp_write_ack(response.payload, dp_seq)
+            except BleProtocolError as exc:
+                raise TransportError("BLE datapoint write was rejected") from exc

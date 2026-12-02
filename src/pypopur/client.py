@@ -81,6 +81,9 @@ class PopurClient:
         dp_types: Mapping[int, DpType] | None = None,
         enum_ranges: Mapping[int, Sequence[str]] | None = None,
         product_schema: Mapping[str, SchemaBean] | None = None,
+        beacon_key: bytes | None = None,
+        secret_key: str | None = None,
+        new_security: bool = False,
         timeout: float = 7.0,
     ) -> PopurClient:
         """Experimental Tuya BLE-v4 transport for an already-bound device.
@@ -100,6 +103,9 @@ class PopurClient:
                 dp_types=dp_types,
                 enum_ranges=enum_ranges,
                 product_schema=product_schema,
+                beacon_key=beacon_key,
+                secret_key=secret_key,
+                new_security=new_security,
                 timeout=timeout,
             )
         )

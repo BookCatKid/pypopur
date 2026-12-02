@@ -33,8 +33,11 @@ DP_REPORT_WITH_TIME_V4 = 0x8007
 
 FLAG_LOGIN = 4
 FLAG_SESSION = 5
+FLAG_NEW_LOGIN = 14
+FLAG_NEW_SESSION = 15
 MAX_FRAME_SIZE = 1536
 DEFAULT_FRAGMENT_SIZE = 20
+FRAGMENT_VERSION = 2  # Transport framing version, independent of DP protocol v4.
 
 
 class BleProtocolError(ValueError):
@@ -153,8 +156,8 @@ def unpack_varint(data: bytes, offset: int = 0) -> tuple[int, int]:
     raise BleProtocolError("BLE fragment integer too long")
 
 
-def fragment(data: bytes, *, mtu: int = DEFAULT_FRAGMENT_SIZE, sequence: int = 0) -> list[bytes]:
-    """C SDK's subpacket layout; *mtu* is data bytes per GATT write, not ATT MTU."""
+def fragment(data: bytes, *, mtu: int = DEFAULT_FRAGMENT_SIZE) -> list[bytes]:
+    """Android X2Request subpackets; *mtu* is data bytes per GATT write."""
     if mtu < 5 or not data or len(data) > MAX_FRAME_SIZE:
         raise BleProtocolError("invalid BLE payload size or fragment length")
     parts = []
@@ -164,7 +167,7 @@ def fragment(data: bytes, *, mtu: int = DEFAULT_FRAGMENT_SIZE, sequence: int = 0
         header = bytearray(pack_varint(index))
         if index == 0:
             header += pack_varint(len(data))
-            header.append(0x40 | (sequence & 0x0F))
+            header.append(FRAGMENT_VERSION << 4)  # Android qqbdppb.bdpdqbp(2, ...)
         room = mtu - len(header)
         if room <= 0:
             raise BleProtocolError("fragment header exceeds GATT write limit")
@@ -196,7 +199,7 @@ class FragmentAssembler:
                 if offset >= len(packet):
                     raise BleProtocolError("missing BLE fragment version/sequence")
                 version = packet[offset] >> 4
-                if version != 4:
+                if version not in (2, 4):
                     raise BleProtocolError(f"unsupported BLE fragment version {version}")
                 offset += 1
                 if not 1 <= length <= MAX_FRAME_SIZE:
@@ -239,9 +242,56 @@ def session_key(local_key: str, random6: bytes) -> bytes:
     return hashlib.md5(local_key[:6].encode("ascii") + random6).digest()
 
 
+def new_login_key(local_key: str, secret_key: str) -> bytes:
+    """Tuya P4 new-security device-info key (flag 14)."""
+    login_key(local_key)
+    if len(secret_key) != 16 or not secret_key.isascii():
+        raise BleProtocolError("new-security secret key must be 16 ASCII characters")
+    return hashlib.md5((local_key + secret_key).encode("ascii")).digest()
+
+
+def new_session_key(local_key: str, secret_key: str, random6: bytes) -> bytes:
+    """Tuya P4 new-security session key (flag 15)."""
+    if len(random6) != 6:
+        raise BleProtocolError("Tuya BLE session random must be six bytes")
+    new_login_key(local_key, secret_key)
+    return hashlib.md5((local_key + secret_key).encode("ascii") + random6).digest()
+
+
+def encode_device_uuid(uuid: str) -> bytes:
+    """Tuya UUID wire format: ASCII or twenty packed base62 characters."""
+    if len(uuid) == 20:
+        alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        if any(char not in alphabet for char in uuid):
+            raise BleProtocolError("invalid Tuya encoded UUID")
+        bits = "".join(f"{alphabet.index(char):06b}" for char in uuid)
+        result = int(bits, 2).to_bytes(15, "big")
+    elif 1 <= len(uuid) <= 16 and uuid.isascii():
+        result = uuid.encode("ascii")
+    else:
+        raise BleProtocolError("BLE UUID must be 1–16 ASCII or 20 base62 characters")
+    return result.ljust(16, b"\xff")
+
+
+def decode_dp_write_ack(payload: bytes, sequence: int) -> None:
+    """Validate Android P4's four-byte reply or the older six-byte firmware reply."""
+    if len(payload) == 4:
+        if int.from_bytes(payload[:2], "big") != sequence & 0xFFFF or payload[3] != 0:
+            raise BleProtocolError("BLE datapoint write was rejected or mismatched")
+    elif len(payload) == 6:
+        if payload[0] != 0 or int.from_bytes(payload[1:5], "big") != sequence or payload[5] != 0:
+            raise BleProtocolError("BLE datapoint write was rejected or mismatched")
+    else:
+        raise BleProtocolError("invalid BLE datapoint write acknowledgement")
+
+
 def encode_frame(frame: BleFrame, key: bytes, *, flag: int, iv: bytes) -> bytes:
     """AES-128-CBC encrypted Tuya v4 frame with zero padding."""
-    if flag not in (FLAG_LOGIN, FLAG_SESSION) or len(key) != 16 or len(iv) != 16:
+    if (
+        flag not in (FLAG_LOGIN, FLAG_SESSION, FLAG_NEW_LOGIN, FLAG_NEW_SESSION)
+        or len(key) != 16
+        or len(iv) != 16
+    ):
         raise BleProtocolError("invalid BLE key, encryption flag, or IV")
     if len(frame.payload) > MAX_FRAME_SIZE - 48:
         raise BleProtocolError("BLE command payload too large")
@@ -263,7 +313,7 @@ def encode_frame(frame: BleFrame, key: bytes, *, flag: int, iv: bytes) -> bytes:
 def decode_frame(data: bytes, key: bytes, *, expected_flag: int | None = None) -> BleFrame:
     if (
         len(data) < 33
-        or data[0] not in (FLAG_LOGIN, FLAG_SESSION)
+        or data[0] not in (FLAG_LOGIN, FLAG_SESSION, FLAG_NEW_LOGIN, FLAG_NEW_SESSION)
         or (len(data) - 17) % 16
         or len(key) != 16
         or len(data) > MAX_FRAME_SIZE

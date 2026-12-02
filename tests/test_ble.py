@@ -10,14 +10,17 @@ import hashlib
 import struct
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from pypopur.ble import BleTuyaTransport
+from pypopur.ble import BleTuyaTransport, discover_tuya_ble
 from pypopur.ble_protocol import (
     DEVICE_INFO,
     DP_REPORT_V4,
     DP_REPORT_WITH_TIME_V4,
     DP_WRITE,
     FLAG_LOGIN,
+    FLAG_NEW_LOGIN,
+    FLAG_NEW_SESSION,
     FLAG_SESSION,
     PAIR,
     STATE_QUERY,
@@ -30,10 +33,12 @@ from pypopur.ble_protocol import (
     DpType,
     FragmentAssembler,
     crc16,
+    decode_dp_write_ack,
     decode_frame,
     decode_klv,
     decode_report,
     dp_write_payload,
+    encode_device_uuid,
     encode_frame,
     encode_klv,
     fragment,
@@ -47,29 +52,53 @@ from pypopur.exceptions import HandshakeError, TransportError
 from pypopur.sdk.schema import SchemaBean
 
 KEY = "0123456789abcdef"
+SECRET_KEY = "abcdef0123456789"
 RAND6 = b"ABCDEF"
 FAKE_IV = bytes(range(16))
 
 
 class FakeServices(list):
-    def __init__(self, *, valid: bool = True):
+    def __init__(self, *, valid: bool = True, properties: tuple[str, ...] = ()):
         super().__init__([SimpleNamespace(uuid=TUYA_BLE_SERVICE)] if valid else [])
+        self.properties = properties
 
     def get_characteristic(self, value: str):
-        return value if self and value in (TUYA_BLE_WRITE, TUYA_BLE_NOTIFY) else None
+        if not self or value not in (TUYA_BLE_WRITE, TUYA_BLE_NOTIFY):
+            return None
+        return SimpleNamespace(properties=self.properties) if self.properties else value
 
 
 class FakeGatt:
     """Exact peer-side handshake, no caller implementation reuse for CRC/code layout."""
 
-    def __init__(self, *, bound: bool = True, valid_service: bool = True, auth_flags: int = 0):
-        self.services = FakeServices(valid=valid_service)
+    def __init__(
+        self,
+        *,
+        bound: bool = True,
+        valid_service: bool = True,
+        auth_flags: int = 0,
+        pair_status: int = 2,
+        ack_style: str = "android",
+        mtu_size: int = 23,
+        expected_pair: bytes | None = None,
+        new_security: bool = False,
+        properties: tuple[str, ...] = (),
+    ):
+        self.services = FakeServices(valid=valid_service, properties=properties)
+        self.new_security = new_security
+        self.write_with_response = (
+            "write-without-response" not in properties or "write" in properties
+        )
         self.assembler = FragmentAssembler()
         self.connected = False
         self._callback = None
         self.seq = 100
         self.info_bound = bound
         self.auth_flags = auth_flags
+        self.pair_status = pair_status
+        self.expected_pair = expected_pair
+        self.ack_style = ack_style
+        self.mtu_size = mtu_size
         self.writes: list[BleFrame] = []
         self.last_written_dps: list[BleDatapoint] = []
         self.query_dps: list[BleDatapoint] = [
@@ -93,27 +122,40 @@ class FakeGatt:
 
     async def write_gatt_char(self, uuid, packet, response=False):
         assert uuid == TUYA_BLE_WRITE
-        assert response is False
+        assert response is self.write_with_response
+        if packet[0] == 0:
+            # Independent fixture: qqbdppb.bdpdqbp(2, ...) sends 0x20.
+            index_end = 1
+            while packet[index_end] & 0x80:
+                index_end += 1
+            assert packet[index_end + 1] == 0x20
         blob = self.assembler.feed(packet)
         if blob is None:
             return
         flag = blob[0]
         self.last_type = flag
-        crypt_key = (
-            hashlib.md5(KEY[:6].encode()).digest()
-            if flag == FLAG_LOGIN
-            else hashlib.md5(KEY[:6].encode() + RAND6).digest()
-        )
+        if flag == FLAG_NEW_LOGIN:
+            crypt_key = hashlib.md5((KEY + SECRET_KEY).encode()).digest()
+        elif flag == FLAG_NEW_SESSION:
+            crypt_key = hashlib.md5((KEY + SECRET_KEY).encode() + RAND6).digest()
+        elif flag == FLAG_LOGIN:
+            crypt_key = hashlib.md5(KEY[:6].encode()).digest()
+        else:
+            assert flag == FLAG_SESSION
+            crypt_key = hashlib.md5(KEY[:6].encode() + RAND6).digest()
         incoming = decode_frame(blob, crypt_key)
         self.writes.append(incoming)
         if incoming.command == DEVICE_INFO:
-            assert incoming.payload == b"\x00\x14"
+            assert incoming.payload == struct.pack(">H", max(20, self.mtu_size - 3))
             # firmware v4 response: firmwareVer2, protocol(4,2), flags, bound, rand6
             data = b"\x00\x00\x04\x02" + bytes([self.auth_flags, int(self.info_bound)]) + RAND6
             self._notify(DEVICE_INFO, data, acknowledgement=incoming.sequence, login=True)
         elif incoming.command == PAIR:
-            assert len(incoming.payload) == 44
-            self._notify(PAIR, b"\x02", acknowledgement=incoming.sequence)
+            expected = self.expected_pair or (
+                b"0123456789abcdef" + KEY[:6].encode() + b"a" * 22 + b"\x00\x01"
+            )
+            assert incoming.payload == expected
+            self._notify(PAIR, bytes([self.pair_status]), acknowledgement=incoming.sequence)
         elif incoming.command == STATE_QUERY:
             assert incoming.payload == b""
             data = b"\x00\x00\x00\x00\x01\x80\x00" + encode_klv(self.query_dps)
@@ -121,32 +163,70 @@ class FakeGatt:
         elif incoming.command == DP_WRITE:
             assert incoming.payload[0] == 0
             dp_seq = int.from_bytes(incoming.payload[1:5], "big")
-            assert dp_seq == incoming.sequence
+            assert dp_seq == 1
+            assert dp_seq != incoming.sequence  # Independent DP and BLE frame sequences.
             self.last_written_dps = decode_klv(incoming.payload[5:])
             assert self.last_written_dps
-            self._notify(
-                DP_WRITE, incoming.payload[:5] + b"\x00", acknowledgement=incoming.sequence
+            payload = (
+                struct.pack(">HBB", dp_seq, 0, 0)
+                if self.ack_style == "android"
+                else incoming.payload[:5] + b"\x00"
             )
+            self._notify(DP_WRITE, payload, acknowledgement=incoming.sequence)
 
     def _notify(self, command, payload, *, acknowledgement=0, login=False):
         self.seq += 1
-        crypt_key = (
-            hashlib.md5(KEY[:6].encode()).digest()
-            if login
-            else hashlib.md5(KEY[:6].encode() + RAND6).digest()
-        )
+        if self.new_security:
+            crypt_key = hashlib.md5(
+                (KEY + SECRET_KEY).encode() + (b"" if login else RAND6)
+            ).digest()
+            auth_flag = FLAG_NEW_LOGIN if login else FLAG_NEW_SESSION
+        else:
+            crypt_key = hashlib.md5(KEY[:6].encode() + (b"" if login else RAND6)).digest()
+            auth_flag = FLAG_LOGIN if login else FLAG_SESSION
         encoded = encode_frame(
             BleFrame(self.seq, acknowledgement, command, payload),
             crypt_key,
-            flag=FLAG_LOGIN if login else FLAG_SESSION,
+            flag=auth_flag,
             iv=FAKE_IV,
         )
-        for fragment_part in fragment(encoded, sequence=self.seq):
+        for fragment_part in fragment(encoded):
             assert self._callback is not None
             self._callback(None, bytearray(fragment_part))
 
 
 class WireTests(unittest.TestCase):
+    def test_android_transport_version_is_not_application_version(self):
+        # APK qqbdppb.bdpdqbp(2, ...) is independent of Tuya's v4 DP codec.
+        packets = fragment(bytes(range(64)))
+        self.assertEqual(packets[0][:8], bytes.fromhex("00 40 20 00 01 02 03 04"))
+        rx = FragmentAssembler()
+        for item in packets[:-1]:
+            self.assertIsNone(rx.feed(item))
+        self.assertEqual(rx.feed(packets[-1]), bytes(range(64)))
+        # A generic firmware SDK may also emit transport v4.
+        self.assertEqual(FragmentAssembler().feed(b"\x00\x03\x40cat"), b"cat")
+
+    def test_android_uuid_packing_vectors(self):
+        self.assertEqual(encode_device_uuid("abc"), b"abc" + b"\xff" * 13)
+        self.assertEqual(encode_device_uuid("0" * 20), b"\x00" * 15 + b"\xff")
+        self.assertEqual(encode_device_uuid("0" * 19 + "A"), b"\x00" * 14 + b"\x24\xff")
+        with self.assertRaisesRegex(BleProtocolError, "encoded UUID"):
+            encode_device_uuid("!" * 20)
+
+    def test_android_and_firmware_dp_ack_formats(self):
+        decode_dp_write_ack(bytes.fromhex("00 01 80 00"), 1)
+        decode_dp_write_ack(bytes.fromhex("00 00 00 00 01 00"), 1)
+        for bad in (
+            bytes.fromhex("00 02 80 00"),
+            bytes.fromhex("00 01 80 01"),
+            bytes.fromhex("00 00 00 00 02 00"),
+            bytes.fromhex("00 00 00 00 01 01"),
+            b"\x00",
+        ):
+            with self.assertRaises(BleProtocolError):
+                decode_dp_write_ack(bad, 1)
+
     def test_crc16_from_reference_vector(self):
         self.assertEqual(crc16(b"123456789"), 0x4B37)
 
@@ -177,10 +257,10 @@ class WireTests(unittest.TestCase):
         self.assertEqual(session_key(KEY, RAND6), hashlib.md5(b"012345ABCDEF").digest())
         frame = BleFrame(0x11223344, 0, 0x0027, b"x" * 180)
         encoded = encode_frame(frame, aes_key, flag=FLAG_LOGIN, iv=FAKE_IV)
-        pieces = fragment(encoded, mtu=20, sequence=0x11223344)
+        pieces = fragment(encoded, mtu=20)
         self.assertTrue(all(1 <= len(p) <= 20 for p in pieces))
         self.assertEqual(pieces[0][0], 0)
-        self.assertEqual(pieces[0][3], 0x44)
+        self.assertEqual(pieces[0][3], 0x20)  # Android X2Request transport version 2
         assembler = FragmentAssembler()
         for fragment_part in pieces[:-1]:
             self.assertIsNone(assembler.feed(fragment_part))
@@ -304,6 +384,150 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(client.transport, BleTuyaTransport)
         self.assertFalse(client.transport.connected)
 
+    async def test_official_pair_status_zero_and_firmware_ack_fallback(self):
+        fake = FakeGatt(pair_status=0, ack_style="firmware")
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            dp_types={1: DpType.BOOL},
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        await transport.write_dps({1: True})
+        self.assertEqual(len(fake.writes[1].payload), 46)
+        self.assertEqual(int.from_bytes(fake.writes[-1].payload[1:5], "big"), 1)
+        await transport.close()
+
+    async def test_beacon_key_is_required_only_if_device_requests_it(self):
+        fake = FakeGatt(auth_flags=0x10)
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        with self.assertRaisesRegex(HandshakeError, "beacon key"):
+            await transport.connect()
+        self.assertEqual([frame.command for frame in fake.writes], [DEVICE_INFO])
+        beacon = b"B" * 16
+        fake2 = FakeGatt(
+            auth_flags=0x10,
+            expected_pair=b"0123456789abcdef"
+            + KEY[:6].encode()
+            + b"a" * 22
+            + b"\x10"
+            + beacon
+            + b"\x01",
+        )
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            beacon_key=beacon,
+            gatt_factory=lambda address, timeout: fake2,
+        )
+        await transport.connect()
+        self.assertTrue(transport.connected)
+        await transport.close()
+
+    async def test_new_security_uses_full_keys_and_new_flag(self):
+        pair_data = (
+            b"0123456789abcdef"
+            + KEY[:6].encode()
+            + b"a" * 22
+            + b"\x00\x01"
+            + KEY.encode()
+            + SECRET_KEY.encode()
+            + bytes(4)
+        )
+        fake = FakeGatt(new_security=True, expected_pair=pair_data)
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            new_security=True,
+            secret_key=SECRET_KEY,
+            dp_types={1: DpType.BOOL},
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        await transport.write_dps({1: True})
+        self.assertEqual(fake.last_type, FLAG_NEW_SESSION)
+        self.assertEqual(fake.writes[1].payload, pair_data)
+        await transport.close()
+        with self.assertRaisesRegex(ValueError, "existing secret key"):
+            BleTuyaTransport(
+                "fake-address",
+                KEY,
+                device_uuid="0123456789abcdef",
+                device_id="a" * 22,
+                new_security=True,
+            )
+
+    async def test_characteristic_write_modes_use_bleak_metadata(self):
+        fake = FakeGatt(properties=("write-without-response",))
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        self.assertFalse(transport._write_with_response)
+        await transport.close()
+
+    async def test_bleak_negotiated_mtu_is_used(self):
+        fake = FakeGatt(mtu_size=247)
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        self.assertEqual(transport._fragment_size, 244)
+        await transport.close()
+
+    async def test_bleak_scanner_discovers_only_tuya_candidates(self):
+        class FakeScanner:
+            @staticmethod
+            async def discover(*, timeout, return_adv):
+                self.assertEqual(timeout, 3.0)
+                self.assertTrue(return_adv)
+                return {
+                    "a": (
+                        SimpleNamespace(address="A", name="Other Tuya"),
+                        SimpleNamespace(
+                            service_uuids=[], manufacturer_data={2000: b"abc"}, local_name=""
+                        ),
+                    ),
+                    "b": (
+                        SimpleNamespace(address="B", name="Tuya radio"),
+                        SimpleNamespace(
+                            service_uuids=["000001a2-0000-1000-8000-00805f9b34fb"],
+                            manufacturer_data={},
+                            local_name="BLE S7",
+                        ),
+                    ),
+                    "c": (
+                        SimpleNamespace(address="C", name="LB24KCTRL"),
+                        SimpleNamespace(
+                            service_uuids=[], manufacturer_data={}, local_name="LB24KCTRL"
+                        ),
+                    ),
+                }
+
+        with patch.dict("sys.modules", {"bleak": SimpleNamespace(BleakScanner=FakeScanner)}):
+            candidates = await discover_tuya_ble(timeout=3.0)
+        self.assertEqual(candidates, [("A", "Other Tuya"), ("B", "BLE S7")])
+
     async def test_read_and_verified_write(self):
         fake = FakeGatt()
         transport = BleTuyaTransport(
@@ -324,6 +548,21 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.last_type, FLAG_SESSION)
         await transport.close()
         self.assertFalse(fake.connected)
+
+    async def test_encoded_uuid_pair_writes_packed_bytes(self):
+        fake = FakeGatt(
+            expected_pair=b"\x00" * 15 + b"\xff" + KEY[:6].encode() + b"a" * 22 + b"\x00\x01",
+        )
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0" * 20,
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        self.assertEqual(fake.writes[1].payload[:16], b"\x00" * 15 + b"\xff")
+        await transport.close()
 
     async def test_required_existing_bound_pair_ack(self):
         fake = FakeGatt()
@@ -352,7 +591,7 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.command for f in fake.writes], [DEVICE_INFO])
         self.assertFalse(fake.connected)
 
-    async def test_advanced_ble_authentication_is_explicitly_rejected(self):
+    async def test_certificate_authentication_only_when_both_bits_are_set(self):
         for flags in (0x02, 0x08, 0x0A):
             fake = FakeGatt(auth_flags=flags)
             transport = BleTuyaTransport(
@@ -362,10 +601,15 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
                 device_id="a" * 22,
                 gatt_factory=lambda address, timeout, peer=fake: peer,
             )
-            with self.assertRaisesRegex(HandshakeError, "advanced BLE authentication"):
+            if flags == 0x0A:
+                with self.assertRaisesRegex(HandshakeError, "server-assisted"):
+                    await transport.connect()
+                self.assertEqual([f.command for f in fake.writes], [DEVICE_INFO])
+                self.assertFalse(fake.connected)
+            else:
                 await transport.connect()
-            self.assertEqual([f.command for f in fake.writes], [DEVICE_INFO])
-            self.assertFalse(fake.connected)
+                self.assertTrue(transport.connected)
+                await transport.close()
 
     async def test_require_fd50_service(self):
         fake = FakeGatt(valid_service=False)

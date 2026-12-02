@@ -8,7 +8,7 @@ from .activity import (
     ActivityEvent,
     extract_activity_events,
 )
-from .ble import BleTuyaTransport
+from .ble import BleTuyaTransport, discover_tuya_ble
 from .ble_protocol import BleDatapoint, BleProtocolError, DpType
 from .bootstrap import LocalConfigBootstrap, resolve_local_config
 from .client import PopurClient
