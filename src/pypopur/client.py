@@ -73,11 +73,13 @@ class PopurClient:
     @classmethod
     def ble(
         cls,
-        address: str,
+        address: str | None,
         local_key: str,
         *,
         device_uuid: str,
         device_id: str,
+        device_mac: str | None = None,
+        scan_timeout: float = 15.0,
         dp_types: Mapping[int, DpType] | None = None,
         enum_ranges: Mapping[int, Sequence[str]] | None = None,
         product_schema: Mapping[str, SchemaBean] | None = None,
@@ -100,6 +102,8 @@ class PopurClient:
                 local_key,
                 device_uuid=device_uuid,
                 device_id=device_id,
+                device_mac=device_mac,
+                scan_timeout=scan_timeout,
                 dp_types=dp_types,
                 enum_ranges=enum_ranges,
                 product_schema=product_schema,

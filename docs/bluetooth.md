@@ -20,7 +20,7 @@ async def main():
 asyncio.run(main())
 ```
 
-This performs scanning only, returning `(address, name)` candidates with Tuya manufacturer ID `0x07D0`, advertising service `0x01A2`, or GATT service `FD50`. Other Tuya products may match; this does **not** prove that a candidate is an S7. Linux/Windows typically return BLE MAC addresses, macOS returns CoreBluetooth UUIDs. The scanner does not connect, provision, reset, or manipulate the device or Wi-Fi.
+This performs scanning only, returning `(address, name)` candidates with a **valid P4 advertisement**: Tuya manufacturer ID `0x07D0` **and** service data for `0x01A2`, parsed using the Popur APK's field layout. It rejects unrelated radios, including the S7's internal `LB24KCTRL` advertisement. Other Tuya products may still match; this does **not** prove that a candidate is an S7. Linux/Windows typically return BLE MAC addresses, macOS returns CoreBluetooth UUIDs. The scanner does not connect, provision, reset, or manipulate the device or Wi-Fi.
 
 ## Use with an already-activated device
 
@@ -28,7 +28,7 @@ This performs scanning only, returning `(address, name)` candidates with Tuya ma
 from pypopur import PopurClient, DpType
 
 client = PopurClient.ble(
-    "BLE-ADDRESS-OR-COREBLUETOOTH-UUID",
+    None,                         # scan for this specific already-bound S7
     "EXISTING-16-CHAR-LOCAL-KEY",
     device_uuid="EXISTING-DEVICE-UUID",
     device_id="EXISTING-CLOUD-DEVICE-ID",
@@ -37,6 +37,8 @@ client = PopurClient.ble(
 async with client:
     print(await client.read_dps())
 ```
+
+Passing `address=None` is the **official-style discovery path** for an existing device. The library scans with Bleak, parses manufacturer and service-data fields, decrypts the advertised P4 UUID, and matches it to `device_uuid` (or optionally `device_mac="AA:BB:..."` if the device uses MAC-marked advertising). Only a **bound identity match** is accepted; it never chooses the first Tuya device or infers identity from the peripheral name. The returned Bleak `BLEDevice` object is used directly for GATT connection, including on macOS. Reconnection scans again to handle changing BLE addresses. If you already know the Bluetooth address, you can still supply it to skip discovery.
 
 `device_uuid` supports an ordinary ASCII UUID up to 16 bytes or a Tuya 20-character encoded UUID. `device_id` is a different identifier, up to 22 ASCII bytes. Do not interchange them. For writes, prefer `product_schema=verified_schema_map` (an existing `SchemaBean` mapping); otherwise supply `dp_types` and ordered `enum_ranges` from the real product schema, not guesses.
 

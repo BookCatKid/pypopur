@@ -13,6 +13,7 @@ import struct
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
+from .ble_discovery import find_bound_tuya_ble, scan_tuya_p4
 from .ble_protocol import (
     DEFAULT_FRAGMENT_SIZE,
     DEVICE_INFO,
@@ -60,27 +61,10 @@ async def discover_tuya_ble(timeout: float = 10.0) -> list[tuple[str, str]]:
     """
     if timeout <= 0:
         raise ValueError("BLE scan timeout must be positive")
-    try:
-        from bleak import BleakScanner
-    except ImportError as exc:
-        raise TransportDependencyMissing(
-            "Bluetooth discovery requires optional pypopur[bluetooth] dependency"
-        ) from exc
-
-    advertisements = await BleakScanner.discover(timeout=timeout, return_adv=True)
-    candidates = []
-    for device, adv in advertisements.values():
-        services = {str(uuid).lower() for uuid in adv.service_uuids}
-        if (
-            TUYA_BLE_SERVICE in services
-            or "000001a2-0000-1000-8000-00805f9b34fb" in services
-            or 0x07D0 in adv.manufacturer_data
-        ):
-            candidates.append((device.address, adv.local_name or device.name or ""))
-    return sorted(candidates)
+    return sorted((adv.address, adv.name) for adv, _ in await scan_tuya_p4(timeout))
 
 
-def _default_gatt_client(address: str, timeout: float) -> Any:
+def _default_gatt_client(address: Any, timeout: float) -> Any:
     try:
         from bleak import BleakClient
     except ImportError as exc:
@@ -93,7 +77,7 @@ def _default_gatt_client(address: str, timeout: float) -> Any:
 class BleTuyaTransport(PopurTransport):
     """V4 BLE transport for an already-bound Tuya device.
 
-    address: BLE address or macOS CoreBluetooth device UUID.
+    address: optional BLE address or CoreBluetooth device UUID; None scans by identity.
     local_key: existing, user-owned 16-character Tuya local key.
     device_uuid: Tuya UUID (ordinary ASCII or 20-character encoded format).
     device_id: cloud identity of the already-bound device, up to 22 bytes.
@@ -105,11 +89,13 @@ class BleTuyaTransport(PopurTransport):
 
     def __init__(
         self,
-        address: str,
+        address: str | None,
         local_key: str,
         *,
         device_uuid: str,
         device_id: str,
+        device_mac: str | None = None,
+        scan_timeout: float = 15.0,
         dp_types: Mapping[int, DpType] | None = None,
         enum_ranges: Mapping[int, Sequence[str]] | None = None,
         product_schema: Mapping[str, SchemaBean] | None = None,
@@ -118,10 +104,12 @@ class BleTuyaTransport(PopurTransport):
         new_security: bool = False,
         timeout: float = 7.0,
         fragment_size: int = DEFAULT_FRAGMENT_SIZE,
-        gatt_factory: Callable[[str, float], Any] = _default_gatt_client,
+        gatt_factory: Callable[[Any, float], Any] = _default_gatt_client,
     ) -> None:
-        if not address:
+        if address is not None and not address:
             raise ValueError("BLE address must not be empty")
+        if scan_timeout <= 0:
+            raise ValueError("BLE scan timeout must be positive")
         login_key(local_key)
         try:
             uuid_bytes = encode_device_uuid(device_uuid)
@@ -138,6 +126,10 @@ class BleTuyaTransport(PopurTransport):
         if timeout <= 0 or not 5 <= fragment_size <= 247:
             raise ValueError("invalid BLE timeout or fragment size")
         self.address = address
+        self._scan_uuid = device_uuid
+        self._scan_mac = device_mac
+        self._scan_timeout = scan_timeout
+        self._last_discovered_address: str | None = None
         self._local_key = local_key
         self._device_uuid = uuid_bytes
         self._device_id = device_id
@@ -203,7 +195,20 @@ class BleTuyaTransport(PopurTransport):
             self._session_key = None
             self._assembler.reset()
             self.last_protocol_error = None
-            client = self._gatt_factory(self.address, self._timeout)
+            target: Any = self.address
+            if target is None:
+                match = await find_bound_tuya_ble(
+                    self._scan_uuid,
+                    device_mac=self._scan_mac,
+                    timeout=self._scan_timeout,
+                )
+                if match is None:
+                    raise TransportError(
+                        "No advertising bound Tuya P4 device matched this UUID/MAC"
+                    )
+                record, target = match
+                self._last_discovered_address = record.address
+            client = self._gatt_factory(target, self._timeout)
             self._gatt = client
             try:
                 await client.connect()

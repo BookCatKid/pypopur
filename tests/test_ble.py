@@ -495,7 +495,12 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport._fragment_size, 244)
         await transport.close()
 
-    async def test_bleak_scanner_discovers_only_tuya_candidates(self):
+    async def test_bleak_scanner_discovers_only_decoded_tuya_p4(self):
+        # Fixed fixture from qbqqdbd P4 advertisement decoder:
+        # 0x07D0 manufacturer + 0x01A2 service data + AES-encoded UUID.
+        service = bytes.fromhex("4900001074616b6575386b6b61336e617730726b")
+        manufacturer = bytes.fromhex("04000808359baa89863429ca52e007d1fe6f61b3")
+
         class FakeScanner:
             @staticmethod
             async def discover(*, timeout, return_adv):
@@ -503,30 +508,104 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(return_adv)
                 return {
                     "a": (
-                        SimpleNamespace(address="A", name="Other Tuya"),
+                        SimpleNamespace(address="A", name="Invalid generic Tuya"),
                         SimpleNamespace(
-                            service_uuids=[], manufacturer_data={2000: b"abc"}, local_name=""
+                            service_uuids=[],
+                            manufacturer_data={2000: b"abc"},
+                            service_data={},
+                            local_name="",
+                            rssi=-70,
                         ),
                     ),
                     "b": (
-                        SimpleNamespace(address="B", name="Tuya radio"),
+                        SimpleNamespace(address="B", name="Tuya S7"),
                         SimpleNamespace(
-                            service_uuids=["000001a2-0000-1000-8000-00805f9b34fb"],
-                            manufacturer_data={},
+                            service_uuids=[],
+                            manufacturer_data={2000: manufacturer},
+                            service_data={
+                                "000001a2-0000-1000-8000-00805f9b34fb": service,
+                            },
                             local_name="BLE S7",
+                            rssi=-51,
                         ),
                     ),
                     "c": (
                         SimpleNamespace(address="C", name="LB24KCTRL"),
                         SimpleNamespace(
-                            service_uuids=[], manufacturer_data={}, local_name="LB24KCTRL"
+                            service_uuids=[],
+                            manufacturer_data={},
+                            service_data={},
+                            local_name="LB24KCTRL",
+                            rssi=-35,
                         ),
                     ),
                 }
 
         with patch.dict("sys.modules", {"bleak": SimpleNamespace(BleakScanner=FakeScanner)}):
             candidates = await discover_tuya_ble(timeout=3.0)
-        self.assertEqual(candidates, [("A", "Other Tuya"), ("B", "BLE S7")])
+        self.assertEqual(candidates, [("B", "BLE S7")])
+
+    async def test_connect_auto_scans_for_bound_uuid_instead_of_guessing_mac(self):
+        from pypopur.ble_discovery import TuyaBleAdvertisement
+
+        fake = FakeGatt()
+        backend_device = SimpleNamespace(address="randomized-ble-address")
+        captured = []
+
+        def create_client(device, timeout):
+            captured.append(device)
+            return fake
+
+        transport = BleTuyaTransport(
+            None,
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=create_client,
+        )
+        advertisement = TuyaBleAdvertisement(
+            "randomized-ble-address",
+            "Tuya S7",
+            -53,
+            "0123456789abcdef",
+            None,
+            "takeu8kka3naw0rk",
+            404,
+            4,
+            True,
+        )
+
+        async def lookup(uuid, *, device_mac, timeout):
+            self.assertEqual(uuid, "0123456789abcdef")
+            self.assertIsNone(device_mac)
+            self.assertEqual(timeout, 15.0)
+            return advertisement, backend_device
+
+        with patch("pypopur.ble.find_bound_tuya_ble", new=lookup):
+            await transport.connect()
+        self.assertEqual(captured, [backend_device])
+        self.assertTrue(transport.connected)
+        self.assertEqual(transport._last_discovered_address, backend_device.address)
+        await transport.close()
+
+    async def test_auto_scan_fails_closed_without_bound_identity_match(self):
+        transport = BleTuyaTransport(
+            None,
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+        )
+
+        async def no_match(uuid, *, device_mac, timeout):
+            return None
+
+        with (
+            patch("pypopur.ble.find_bound_tuya_ble", new=no_match),
+            self.assertRaisesRegex(TransportError, "No advertising bound Tuya"),
+        ):
+            await transport.connect()
+        self.assertFalse(transport.connected)
+        self.assertIsNone(transport._gatt)
 
     async def test_read_and_verified_write(self):
         fake = FakeGatt()
