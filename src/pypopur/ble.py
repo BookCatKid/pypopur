@@ -412,14 +412,23 @@ class BleTuyaTransport(PopurTransport):
                 raise BleProtocolError("unsupported BLE encryption mode")
             frame = decode_frame(complete, key, expected_flag=flag)
             if frame.command in (DP_REPORT, DP_REPORT_V4, DP_REPORT_WITH_TIME_V4):
-                for dp in decode_report(frame):
+                try:
+                    decoded_dps = decode_report(frame)
+                except BleProtocolError:
+                    # The compiled P4 qbdbdbd.dealWithResponse() explicitly
+                    # acknowledges malformed 0x8006/0x8007 reports with
+                    # version/SN/type/flag all zero and status 1.
+                    if frame.command in (DP_REPORT_V4, DP_REPORT_WITH_TIME_V4):
+                        self._queue_report_ack(frame, b"\0" * 7 + b"\x01")
+                    raise
+                for dp in decoded_dps:
                     self._dps[dp.dp_id] = dp
                 self._dp_event.set()
-                reply = b"" if frame.command == DP_REPORT else frame.payload[:7] + b"\0"
-                if frame.command == DP_REPORT or not (frame.payload[5] & 0x80):
-                    asyncio.get_running_loop().create_task(
-                        self._send(frame.command, reply, acknowledgement=frame.sequence)
-                    ).add_done_callback(self._observe_ack)
+                if frame.command == DP_REPORT:
+                    self._queue_report_ack(frame, b"")
+                elif not (frame.payload[5] & 0x80):
+                    # Android replayDpsReportAck(): report header and success 0.
+                    self._queue_report_ack(frame, frame.payload[:7] + b"\0")
             if frame.acknowledgement:
                 waiting = self._requests.get(frame.acknowledgement)
                 if waiting is not None and not waiting.done():
@@ -431,6 +440,11 @@ class BleTuyaTransport(PopurTransport):
                 if not waiter.done():
                     waiter.set_exception(exc)
 
+    def _queue_report_ack(self, frame: BleFrame, payload: bytes) -> None:
+        asyncio.get_running_loop().create_task(
+            self._send(frame.command, payload, acknowledgement=frame.sequence)
+        ).add_done_callback(self._observe_ack)
+
     @staticmethod
     def _observe_ack(task: asyncio.Task[int]) -> None:
         try:
@@ -439,14 +453,26 @@ class BleTuyaTransport(PopurTransport):
             pass
 
     async def read_dps(self, ids: Collection[int] | None = None) -> Mapping[int, Any]:
+        # Compiled P4 qbdbdbd.queryDps sends one byte per requested DP ID.
+        # An empty payload requests all DPs. Validate before any radio I/O.
+        if ids is None:
+            query_ids: tuple[int, ...] | None = None
+            query_payload = b""
+        else:
+            if any(type(dp_id) is not int or not 1 <= dp_id <= 255 for dp_id in ids):
+                raise BleProtocolError("BLE query DP IDs must be integers from 1 to 255")
+            query_ids = tuple(sorted(set(ids)))
+            if not query_ids:
+                return {}
+            query_payload = bytes(query_ids)
         await self.connect()
         async with self._io_lock:
             self._dps.clear()  # never treat a stale report as the current query response
             self._dp_event.clear()
             self.last_protocol_error = None
-            # Firmware reports 0x8006 asynchronously after 0x0003; it may
-            # send no direct response to 0x0003.
-            await self._send(STATE_QUERY, b"")
+            # The P4 SDK sends the exact requested DP IDs in command 3.
+            # An empty payload requests all DPs. Reports are asynchronous.
+            await self._send(STATE_QUERY, query_payload)
             try:
                 await asyncio.wait_for(self._dp_event.wait(), self._timeout)
             except TimeoutError as exc:

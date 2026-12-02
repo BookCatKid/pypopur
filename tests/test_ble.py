@@ -6,6 +6,7 @@ from the firmware-side specification; this is not a Popur S7 live test.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import struct
 import unittest
@@ -103,6 +104,11 @@ class FakeGatt:
         self.mtu_size = mtu_size
         self.writes: list[BleFrame] = []
         self.last_written_dps: list[BleDatapoint] = []
+        self.query_payloads: list[bytes] = []
+        self.malformed_report = False
+        self.report_needs_ack = False
+        self.expected_dp_sn = 0
+        self.report_acks: list[BleFrame] = []
         self.query_dps: list[BleDatapoint] = [
             BleDatapoint.from_value(1, DpType.BOOL, True),
             BleDatapoint.from_value(25, DpType.VALUE, 256),
@@ -153,19 +159,31 @@ class FakeGatt:
             data = b"\x00\x00\x04\x02" + bytes([self.auth_flags, int(self.info_bound)]) + RAND6
             self._notify(DEVICE_INFO, data, acknowledgement=incoming.sequence, login=True)
         elif incoming.command == PAIR:
+            self.expected_dp_sn = 0
             expected = self.expected_pair or (
                 b"0123456789abcdef" + KEY[:6].encode() + b"a" * 22 + b"\x00\x01"
             )
             assert incoming.payload == expected
             self._notify(PAIR, bytes([self.pair_status]), acknowledgement=incoming.sequence)
         elif incoming.command == STATE_QUERY:
-            assert incoming.payload == b""
-            data = b"\x00\x00\x00\x00\x01\x80\x00" + encode_klv(self.query_dps)
+            self.query_payloads.append(incoming.payload)
+            selected = (
+                [dp for dp in self.query_dps if dp.dp_id in incoming.payload]
+                if incoming.payload
+                else self.query_dps
+            )
+            header = (
+                b"\x00\x00\x00\x00\x01" + (b"\x00" if self.report_needs_ack else b"\x80") + b"\x00"
+            )
+            data = header + (b"\x01\x01\x00" if self.malformed_report else encode_klv(selected))
             self._notify(DP_REPORT_V4, data)
+        elif incoming.command in (DP_REPORT_V4, DP_REPORT_WITH_TIME_V4):
+            self.report_acks.append(incoming)
         elif incoming.command == DP_WRITE:
             assert incoming.payload[0] == 0
             dp_seq = int.from_bytes(incoming.payload[1:5], "big")
-            assert dp_seq == 1
+            self.expected_dp_sn += 1
+            assert dp_seq == self.expected_dp_sn
             assert dp_seq != incoming.sequence  # Independent DP and BLE frame sequences.
             self.last_written_dps = decode_klv(incoming.payload[5:])
             assert self.last_written_dps
@@ -698,6 +716,7 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await transport.read_dps(), {1: True, 25: 256})
         self.assertEqual(await transport.read_dps({25}), {25: 256})
+        self.assertEqual(fake.query_payloads, [b"", b"\x19"])
         await transport.write_dps({1: False})
         self.assertEqual(
             [f.command for f in fake.writes],
@@ -706,6 +725,101 @@ class BleTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.last_type, FLAG_SESSION)
         await transport.close()
         self.assertFalse(fake.connected)
+
+    async def test_targeted_query_uses_exact_requested_wire_ids(self):
+        fake = FakeGatt()
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        self.assertEqual(await transport.read_dps({25, 1}), {1: True, 25: 256})
+        self.assertEqual(fake.query_payloads, [b"\x01\x19"])
+        self.assertEqual(await transport.read_dps({25}), {25: 256})
+        self.assertEqual(fake.query_payloads[-1], b"\x19")
+        await transport.close()
+
+    async def test_query_rejects_invalid_ids_before_bluetooth_io(self):
+        fake = FakeGatt()
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        for bad in ({0}, {-1}, {256}, {True}, {"25"}, {1, 300}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(BleProtocolError, "DP IDs"):
+                await transport.read_dps(bad)
+        self.assertEqual(await transport.read_dps(set()), {})
+        self.assertFalse(fake.connected)
+        self.assertEqual(fake.writes, [])
+
+    async def test_malformed_v4_report_sends_apk_negative_ack(self):
+        fake = FakeGatt()
+        fake.malformed_report = True
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        with self.assertRaises(BleProtocolError):
+            await transport.read_dps()
+        # The negative ACK is queued from the non-async Bleak notify callback.
+        for _ in range(10):
+            if fake.report_acks:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(fake.report_acks), 1)
+        ack = fake.report_acks[0]
+        self.assertEqual(ack.payload, b"\0" * 7 + b"\x01")
+        self.assertGreater(ack.acknowledgement, 0)
+        self.assertEqual(ack.command, DP_REPORT_V4)
+        await transport.close()
+
+    async def test_multiple_write_sequences_are_independent_of_frame_sn(self):
+        fake = FakeGatt()
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            dp_types={1: DpType.BOOL},
+            gatt_factory=lambda address, timeout: fake,
+        )
+        await transport.connect()
+        await transport.write_dps({1: True})
+        await transport.write_dps({1: False})
+        writes = [frame for frame in fake.writes if frame.command == DP_WRITE]
+        self.assertEqual(
+            [frame.payload[:5] for frame in writes],
+            [b"\x00\x00\x00\x00\x01", b"\x00\x00\x00\x00\x02"],
+        )
+        self.assertNotEqual(writes[0].sequence, writes[1].sequence)
+        await transport.close()
+
+    async def test_valid_v4_report_ack_matches_compiled_apk(self):
+        fake = FakeGatt()
+        fake.report_needs_ack = True
+        transport = BleTuyaTransport(
+            "fake-address",
+            KEY,
+            device_uuid="0123456789abcdef",
+            device_id="a" * 22,
+            gatt_factory=lambda address, timeout: fake,
+        )
+        result = await transport.read_dps({1})
+        self.assertEqual(result, {1: True})
+        self.assertEqual(len(fake.report_acks), 1)
+        reply = fake.report_acks[0]
+        self.assertEqual(reply.command, DP_REPORT_V4)
+        self.assertEqual(reply.payload, b"\x00\x00\x00\x00\x01\x00\x00\x00")
+        self.assertGreater(reply.acknowledgement, 0)
+        await transport.close()
 
     async def test_encoded_uuid_pair_writes_packed_bytes(self):
         fake = FakeGatt(
