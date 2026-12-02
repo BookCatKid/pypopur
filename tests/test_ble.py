@@ -12,6 +12,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 from pypopur.ble import BleTuyaTransport, discover_tuya_ble
 from pypopur.ble_protocol import (
     DEVICE_INFO,
@@ -226,6 +228,27 @@ class WireTests(unittest.TestCase):
         ):
             with self.assertRaises(BleProtocolError):
                 decode_dp_write_ack(bad, 1)
+
+    def test_real_s7_crc_valid_device_info_with_nonzero_padding(self):
+        # Installed S7 3.0.30 returned a valid 121-byte device-info frame
+        # whose extra decrypted CBC tail is nonzero. The Android Ret.parse()
+        # accepts it, checking the payload CRC without checking padding.
+        key = login_key(KEY)
+        encoded = encode_frame(
+            BleFrame(4, 1, DEVICE_INFO, bytes(range(121))),
+            key,
+            flag=FLAG_LOGIN,
+            iv=FAKE_IV,
+        )
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(FAKE_IV)).decryptor()
+        plain = bytearray(decryptor.update(encoded[17:]) + decryptor.finalize())
+        self.assertEqual(plain[12 + 121 : 14 + 121], crc16(plain[: 12 + 121]).to_bytes(2, "big"))
+        plain[-1] = 0xA5  # Unused tail, not covered by the declared CRC
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(FAKE_IV)).encryptor()
+        reply = encoded[:17] + encryptor.update(plain) + encryptor.finalize()
+        decoded = decode_frame(reply, key, expected_flag=FLAG_LOGIN)
+        self.assertEqual(decoded.payload, bytes(range(121)))
+        self.assertEqual(decoded.acknowledgement, 1)
 
     def test_crc16_from_reference_vector(self):
         self.assertEqual(crc16(b"123456789"), 0x4B37)

@@ -136,80 +136,73 @@ class ScanWireTests(unittest.TestCase):
 
 
 class KnownDeviceScanTests(unittest.IsolatedAsyncioTestCase):
-    async def test_match_bound_uuid_or_mac_without_guessing(self):
-        matching = TuyaBleAdvertisement(
-            "mac-randomized",
-            "Unknown",
-            -50,
-            "0123456789abcdef",
-            None,
-            "takeu8kka3naw0rk",
-            404,
-            4,
-            True,
-        )
-        wrong = TuyaBleAdvertisement(
-            "other",
-            "Popur S7",
-            -10,
-            "not-our-device",
-            None,
-            None,
-            404,
-            4,
-            True,
-        )
-        unbound = TuyaBleAdvertisement(
-            "unbound",
-            "Popur S7",
-            -5,
-            "0123456789abcdef",
-            None,
-            None,
-            404,
-            4,
-            False,
-        )
-        good_device = SimpleNamespace(address="mac-randomized")
+    @staticmethod
+    def _scanner(records):
+        class FakeScanner:
+            def __init__(self, *, detection_callback):
+                self.callback = detection_callback
 
-        async def fake_scan(timeout):
-            self.assertEqual(timeout, 4.0)
-            return (
-                (wrong, SimpleNamespace(address="other")),
-                (unbound, SimpleNamespace(address="unbound")),
-                (matching, good_device),
-            )
+            async def __aenter__(self):
+                for device, adv in records:
+                    self.callback(device, adv)
+                return self
 
-        with patch("pypopur.ble_discovery.scan_tuya_p4", new=fake_scan):
+            async def __aexit__(self, exc_type, exc_value, tb):
+                return False
+
+        return patch.dict("sys.modules", {"bleak": SimpleNamespace(BleakScanner=FakeScanner)})
+
+    async def test_match_bound_uuid_stops_scan_without_waiting_timeout(self):
+        import time
+
+        dev = SimpleNamespace(address="randomized-ble-address", name="TUYA_")
+        adv = SimpleNamespace(
+            local_name="TUYA_",
+            manufacturer_data={P4_MANUFACTURER: P4_MANUFACTURER_DATA},
+            service_data={P4_SERVICE_UUID: P4_SERVICE},
+            rssi=-55,
+        )
+        with self._scanner([(dev, adv)]):
+            start = time.monotonic()
             found = await find_bound_tuya_ble("0123456789ABCDEF", timeout=4.0)
-        self.assertEqual(found, (matching, good_device))
+            self.assertLess(time.monotonic() - start, 1.5)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertIs(found[1], dev)
+        self.assertTrue(found[0].is_bound)
 
-        mac_record = TuyaBleAdvertisement(
-            "random", "Other", -55, None, "AA:BB:CC:DD:EE:FF", None, 404, 4, True
+    async def test_mac_marked_bound_identity(self):
+        dev = SimpleNamespace(address="new-ble-address", name="Unknown")
+        manufacturer = bytes([6, 0, 8, 8, 1, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        adv = SimpleNamespace(
+            local_name="",
+            manufacturer_data={P4_MANUFACTURER: manufacturer},
+            service_data={P4_SERVICE_UUID: P4_SERVICE},
+            rssi=-50,
         )
+        with self._scanner([(dev, adv)]):
+            found = await find_bound_tuya_ble(
+                "uuid-not-present", device_mac="aabbccddeeff", timeout=0.05
+            )
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found[0].mac, "AA:BB:CC:DD:EE:FF")
 
-        async def mac_scan(timeout):
-            return [(mac_record, good_device)]
-
-        with patch("pypopur.ble_discovery.scan_tuya_p4", new=mac_scan):
-            found = await find_bound_tuya_ble("unavailable-uuid", device_mac="aabbccddeeff")
-        self.assertEqual(found, (mac_record, good_device))
-
-    async def test_never_pick_a_different_tuya_product(self):
-        other = TuyaBleAdvertisement(
-            "AA:AA",
-            "Popur",
-            -10,
-            "not-a-match",
-            None,
-            "takeu8kka3naw0rk",
-            404,
-            4,
-            True,
+    async def test_not_bound_or_wrong_uuid_never_matches(self):
+        dev = SimpleNamespace(address="different-device", name="Popur")
+        adv = SimpleNamespace(
+            local_name="Popur",
+            manufacturer_data={P4_MANUFACTURER: P4_MANUFACTURER_DATA},
+            service_data={P4_SERVICE_UUID: P4_SERVICE},
+            rssi=-12,
         )
-
-        async def scan(timeout):
-            return [(other, SimpleNamespace(address="AA:AA"))]
-
-        with patch("pypopur.ble_discovery.scan_tuya_p4", new=scan):
-            self.assertIsNone(await find_bound_tuya_ble("our-device-uuid"))
+        with self._scanner([(dev, adv)]):
+            self.assertIsNone(await find_bound_tuya_ble("wrong-device", timeout=0.01))
+        unbound = SimpleNamespace(
+            local_name="Popur",
+            manufacturer_data={P4_MANUFACTURER: P4_MANUFACTURER_DATA},
+            service_data={P4_SERVICE_UUID: bytes([P4_SERVICE[0] & ~8]) + P4_SERVICE[1:]},
+            rssi=-12,
+        )
+        with self._scanner([(dev, unbound)]):
+            self.assertIsNone(await find_bound_tuya_ble("0123456789abcdef", timeout=0.01))

@@ -1,12 +1,10 @@
 """Tuya BLE v4 packet codec, independently usable without Bluetooth hardware.
 
-Wire layouts are from Tuya's firmware-side C code:
-- sdk/src/tuya_ble_mutli_tsf_protocol.c (fragment format and DP KLV)
-- sdk/src/tuya_ble_data_handler.c (commands, IV/envelope, CRC)
-- sdk/src/tuya_ble_utils.c (CRC16/Modbus)
-The 6-byte-login-key MD5 derivation is corroborated by the open
-Tuya BLE client implementation; it is not proof that Popur S7's
-Wi-Fi/BLE combo module exposes this protocol after onboarding.
+Packet format verified against the compiled Popur Android 2.1.0 SDK
+and physically exercised against an already-bound Popur S7 3.0.30.
+Generic Tuya firmware SDK C sources are a secondary reference; the live
+S7 confirmed encryption flags 14/15, CRC, the six-byte DP write reply,
+and nonzero encrypted-block tails. Initial activation remains excluded.
 """
 
 from __future__ import annotations
@@ -325,8 +323,12 @@ def decode_frame(data: bytes, key: bytes, *, expected_flag: int | None = None) -
     plain = decryptor.update(data[17:]) + decryptor.finalize()
     seq, ack, cmd, count = struct.unpack_from(">IIHH", plain)
     end = 12 + count
-    if end + 2 > len(plain) or any(plain[end + 2 :]):
-        raise BleProtocolError("invalid BLE payload length or zero padding")
+    # The official Ret.parse() validates the declared payload length and
+    # CRC, but does not require the unused decrypted block tail to be zero.
+    # Real S7 firmware 3.0.30 returned a CRC-valid device-info frame with
+    # nonzero trailing bytes. Rejecting it broke authenticated BLE sessions.
+    if end + 2 > len(plain):
+        raise BleProtocolError("invalid BLE payload length")
     if int.from_bytes(plain[end : end + 2], "big") != crc16(plain[:end]):
         raise BleProtocolError("BLE frame CRC mismatch")
     return BleFrame(seq, ack, cmd, plain[12:end])

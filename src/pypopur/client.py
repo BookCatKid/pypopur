@@ -88,11 +88,12 @@ class PopurClient:
         new_security: bool | None = None,
         timeout: float = 7.0,
     ) -> PopurClient:
-        """Experimental Tuya BLE-v4 transport for an already-bound device.
+        """Tuya BLE-v4 transport for an already-bound device.
 
-        S7 compatibility is NOT established: the internal board-to-board
-        Bluetooth radio is not the Tuya app-side GATT connection. This
-        constructor performs no I/O, pairing or cloud activation.
+        Verified on a real S7 running 3.0.30 in Wi-Fi-offline fallback,
+        including encrypted auth, datapoint read, no-op write, and reconnect.
+        The separate board-to-board radio is not this GATT interface.
+        This constructor performs no I/O, pairing or cloud activation.
         """
         from .ble import BleTuyaTransport
 

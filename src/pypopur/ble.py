@@ -1,6 +1,6 @@
 """Experimental already-bound Tuya BLE v4 datapoint transport.
 
-Implements firmware SDK's FD50 wire protocol, not yet demonstrated on the S7.
+Tuya FD50 wire protocol, physically verified on the bound S7 in Wi-Fi fallback.
 Internal LB24KCTRL <-> LB24KPWRB radio is NOT the Tuya GATT interface.
 No cloud calls, Wi-Fi configuration, activation, unbinding, or resets.
 """

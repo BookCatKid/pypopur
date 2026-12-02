@@ -13,7 +13,7 @@
 - **MQTT events** — real-time DP deltas and alert events over TLS to the app's broker, with reconnect/resubscribe handling
 - **Hybrid transport** — LAN-first with automatic cloud fallback; slow reconciliation tier for settings DPs and pet data the LAN omits
 - **Discovery** — passive UDP announcements plus active host location via ARP MAC match and port-6668 subnet scan
-- **Experimental Bluetooth** — optional Tuya BLE v4 GATT codec and transport, simulated-peer tested; **S7 Bluetooth control has not been verified** ([details](docs/bluetooth.md))
+- **Bluetooth offline fallback** — Tuya BLE v4 over Bleak, **verified on a real already-activated S7**: encrypted pairing, datapoint reads, same-value configuration write, acknowledgement, and reconnection. The S7 advertises BLE when Wi-Fi is unavailable ([details](docs/bluetooth.md))
 - **DP codecs** — all firmware-4 packed payloads decoded (settings, calibration, radar config, cat weight, visit records)
 - **Pet tracking** — household pet profiles, per-visit weight/duration records decoded from the app's own format
 - **Home Assistant** — this SDK powers the separate [Popur S7 Home Assistant integration](https://github.com/BookCatKid/popur-s7-ha)

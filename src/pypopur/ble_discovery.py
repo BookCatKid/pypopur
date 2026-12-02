@@ -7,6 +7,7 @@ Do not confuse the distinct S7 LB24KCTRL inter-board BLE radio with this.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from typing import Any
@@ -214,15 +215,45 @@ async def find_bound_tuya_ble(
     No ambiguous 'first Tuya peripheral' fallback. Returns a BLEDevice for
     reliable Bleak connect (especially macOS/CoreBluetooth).
     """
+    if timeout <= 0:
+        raise ValueError("BLE scan timeout must be positive")
+    try:
+        from bleak import BleakScanner
+    except ImportError as exc:
+        from .exceptions import TransportDependencyMissing
+
+        raise TransportDependencyMissing(
+            "Bluetooth discovery requires optional pypopur[bluetooth] dependency"
+        ) from exc
+
     normalized_mac = device_mac.replace(":", "").lower() if device_mac else None
-    candidates = []
-    for adv, device in await scan_tuya_p4(timeout):
-        if not adv.is_bound:
-            continue
-        if (adv.device_uuid and adv.device_uuid.lower() == device_uuid.lower()) or (
-            normalized_mac and adv.mac and adv.mac.replace(":", "").lower() == normalized_mac
+    matched: tuple[TuyaBleAdvertisement, Any] | None = None
+    matched_event = asyncio.Event()
+
+    def on_advertisement(device: Any, adv: Any) -> None:
+        nonlocal matched
+        if matched is not None:
+            return
+        record = parse_tuya_p4_advertisement(
+            device.address,
+            adv.local_name or device.name or "",
+            adv.manufacturer_data,
+            adv.service_data,
+            rssi=adv.rssi,
+        )
+        if record is None or not record.is_bound:
+            return
+        if (record.device_uuid and record.device_uuid.lower() == device_uuid.lower()) or (
+            normalized_mac and record.mac and record.mac.replace(":", "").lower() == normalized_mac
         ):
-            candidates.append((adv, device))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: item[0].rssi if item[0].rssi is not None else -127)
+            matched = (record, device)
+            matched_event.set()
+
+    # Stop as soon as this specific bound device is found, instead of
+    # waiting out the full offline-fallback scan timeout.
+    async with BleakScanner(detection_callback=on_advertisement):
+        try:
+            await asyncio.wait_for(matched_event.wait(), timeout)
+        except TimeoutError:
+            pass
+    return matched
