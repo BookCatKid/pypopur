@@ -222,7 +222,12 @@ class BizProp:
 @dataclass(frozen=True, slots=True)
 class Pet:
     """One ``m.ha.pet.group.list`` row — a household pet profile
-    (Popur ``feature/pet`` Pet model). ``owner_id`` is the home gid."""
+    (Popur ``feature/pet`` Pet model). ``owner_id`` is the home gid.
+
+    The profile photo arrives twice: ``avatar`` is a relative storage
+    path (no host), ``avatar_display`` the pre-signed HTTPS URL the app
+    renders, re-signed on every fetch.
+    """
 
     pet_id: int | None
     name: str
@@ -233,6 +238,7 @@ class Pet:
     weight: int | None
     birth: int | None
     avatar: str | None
+    avatar_display: str | None
     ext_info: str | None
     owner_id: str | None
     activeness: int | None
@@ -252,6 +258,7 @@ class Pet:
             weight=_int_or_none(obj.get("weight")),
             birth=_int_or_none(obj.get("birth")),
             avatar=_str_or_none(obj.get("avatar")),
+            avatar_display=_str_or_none(obj.get("avatarDisplay")),
             ext_info=_str_or_none(obj.get("extInfo")),
             owner_id=_str_or_none(obj.get("ownerId")),
             activeness=_int_or_none(obj.get("activeness")),

@@ -123,6 +123,29 @@ class BeanTests(unittest.TestCase):
         self.assertEqual(pet.ext_info, "Leopold Zoom Roff")
         self.assertEqual(pet.owner_id, "284696674")
         self.assertEqual(pet.activeness, 1)
+        # No photo uploaded in the app: ``avatar`` is present but empty,
+        # and ``avatarDisplay`` is absent from the row entirely, so the
+        # parser yields "" and None respectively.
+        self.assertEqual(pet.avatar, "")
+        self.assertIsNone(pet.avatar_display)
+
+    def test_pet_from_json_with_photo(self) -> None:
+        """A profile with a photo carries it twice: ``avatar`` is the
+        relative storage path of the upload (``tuya.m.storage.upload.sign``,
+        ``biz="pet"``), ``avatarDisplay`` the pre-signed HTTPS URL the app
+        renders. Both must survive parsing untouched."""
+        relative = "smart/user_res/az/pet/avatar_upload_abc123.jpg"
+        signed = (
+            "https://popur-cdn.example.com/pet/avatar_upload_abc123.jpg"
+            "?X-Amz-Expires=3600&X-Amz-Signature=deadbeef"
+        )
+        pet = Pet.from_json(dict(PET_ROW, avatar=relative, avatarDisplay=signed))
+        self.assertEqual(pet.avatar, relative)
+        self.assertEqual(pet.avatar_display, signed)
+        # The raw mapping keeps both, so consumers on older releases can
+        # still recover the display URL.
+        self.assertEqual(pet.raw["avatar"], relative)
+        self.assertEqual(pet.raw["avatarDisplay"], signed)
 
     def test_pet_record_page_wrapped(self) -> None:
         page = PetRecordPage.from_json(
