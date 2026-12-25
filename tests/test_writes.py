@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
-from zoneinfo import ZoneInfo
 
 from pypopur import PetRecordDayStats
 from pypopur.mobile import PopurAccount
@@ -202,7 +201,7 @@ class BeanTests(unittest.TestCase):
 
 class PetRecordDayStatsTests(unittest.TestCase):
     def test_daily_stats(self) -> None:
-        zone = ZoneInfo("America/Los_Angeles")
+        zone = timezone(timedelta(hours=-8))
         day = date(2026, 12, 25)
 
         def record(hour: int, minute: int, weight: int, duration: int, *,
@@ -228,7 +227,7 @@ class PetRecordDayStatsTests(unittest.TestCase):
         self.assertEqual(stats, PetRecordDayStats(3, 11, latest.record_time, 5.0, 4.5))
 
     def test_rounds_half_up_and_excludes_undecodable_measurements(self) -> None:
-        zone = ZoneInfo("UTC")
+        zone = UTC
         day = date(1970, 1, 1)
         records = [
             PetRecord.from_json({"time": 1000, "dpCode": "20", "value": "020fa0000a"}),
@@ -243,14 +242,14 @@ class PetRecordDayStatsTests(unittest.TestCase):
 
     def test_empty_day(self) -> None:
         self.assertEqual(
-            PetRecordDayStats.from_records([], date(1970, 1, 1), ZoneInfo("UTC")),
+            PetRecordDayStats.from_records([], date(1970, 1, 1), UTC),
             PetRecordDayStats(0, 0, None, None, None),
         )
 
     def test_missing_measurements(self) -> None:
         record = PetRecord.from_json({"time": 1000, "dpCode": "20", "value": "bad"})
         self.assertEqual(
-            PetRecordDayStats.from_records([record], date(1970, 1, 1), ZoneInfo("UTC")),
+            PetRecordDayStats.from_records([record], date(1970, 1, 1), UTC),
             PetRecordDayStats(1, 0, 1000, None, None),
         )
 
