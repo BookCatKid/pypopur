@@ -222,12 +222,7 @@ class BizProp:
 @dataclass(frozen=True, slots=True)
 class Pet:
     """One ``m.ha.pet.group.list`` row — a household pet profile
-    (Popur ``feature/pet`` Pet model). ``owner_id`` is the home gid.
-
-    The profile photo arrives twice: ``avatar`` is a relative storage
-    path (no host), ``avatar_display`` the pre-signed HTTPS URL the app
-    renders, re-signed on every fetch.
-    """
+    (Popur ``feature/pet`` Pet model). ``owner_id`` is the home gid."""
 
     pet_id: int | None
     name: str
@@ -243,9 +238,6 @@ class Pet:
     activeness: int | None
     gmt_create: int | None
     gmt_modified: int | None
-    # Last on purpose: the pre-signed display URL is a bearer credential,
-    # kept out of ``repr`` like ``raw``, and defaulted so older callers
-    # that construct ``Pet`` without it keep working.
     avatar_display: str | None = field(default=None, repr=False)
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
