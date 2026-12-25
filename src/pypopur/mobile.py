@@ -2123,10 +2123,11 @@ class PopurAccount:
 
     async def pet_records(
         self,
-        home_id: int | str,
+        home_id: int | str | None = None,
         *,
-        pet_id: int | None = None,
-        log_type: int | None = None,
+        device_id: str | None = None,
+        pet_id: int | Sequence[int] | None = None,
+        log_type: str | Sequence[str] | None = None,
         start_time: int | None = None,
         end_time: int | None = None,
         page_no: int = 1,
@@ -2134,8 +2135,8 @@ class PopurAccount:
     ) -> PetRecordPage:
         """``m.ha.pet.record.list`` v1.0 — per-pet usage/weight records.
 
-        Times are epoch millis; the app always sends ``pageNo``/
-        ``pageSize`` inside the ``queryJson`` string."""
+        Filter by home, device, pet IDs, or log types. Times are epoch millis.
+        Pagination and filters are sent inside the ``queryJson`` string."""
 
         result = await self.api.request(
             "m.ha.pet.record.list",
@@ -2143,6 +2144,8 @@ class PopurAccount:
             {
                 "queryJson": pet_query_json(
                     home_id,
+                    device_id=device_id,
+                    biz_types=(),
                     start_time=start_time,
                     end_time=end_time,
                     log_type=log_type,
@@ -2445,17 +2448,11 @@ class PopurAccount:
         )
 
     async def delete_pet(self, home_id: int | str, pet_id: int) -> Any:
-        """Delete a pet via ``m.ha.pet.group.update`` — the app's
-        ``DeletePetRequest(petId, ownerId)`` flows through the update
-        endpoint with ``activeness: 0``."""
+        """Delete a pet via ``m.ha.pet.group.delete`` v1.0."""
         return await self.api.request(
-            "m.ha.pet.group.update",
+            "m.ha.pet.group.delete",
             "1.0",
-            {
-                "petJson": pet_json(
-                    home_id, pet_id=pet_id, activeness=0
-                )
-            },
+            {"petId": pet_id, "ownerId": str(home_id)},
         )
 
     def connect_events(

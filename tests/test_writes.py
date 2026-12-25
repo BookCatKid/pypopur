@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
 
+from pypopur import PetRecordDayStats
 from pypopur.mobile import PopurAccount
 from pypopur.reads import Pet, PetRecord, PetRecordPage
 from pypopur.writes import (
@@ -63,8 +65,10 @@ class BuilderTests(unittest.TestCase):
         q = json.loads(
             pet_query_json(
                 "284696674",
+                device_id="dev1",
+                biz_types=(),
                 pet_id=170099,
-                log_type=2,
+                log_type="excretionDurationReport",
                 start_time=1000,
                 end_time=2000,
                 page_no=2,
@@ -72,9 +76,10 @@ class BuilderTests(unittest.TestCase):
             )
         )
         self.assertEqual(q["ownerId"], "284696674")
-        self.assertEqual(q["bizTypes"], [1])
-        self.assertEqual(q["petId"], 170099)
-        self.assertEqual(q["logType"], 2)
+        self.assertNotIn("bizTypes", q)
+        self.assertEqual(q["devId"], "dev1")
+        self.assertEqual(q["petId"], [170099])
+        self.assertEqual(q["logType"], ["excretionDurationReport"])
         self.assertEqual(q["startTime"], 1000)
         self.assertEqual(q["endTime"], 2000)
         self.assertEqual(q["pageNo"], 2)
@@ -194,6 +199,61 @@ class BeanTests(unittest.TestCase):
         self.assertIsNone(page.total)
 
 
+class PetRecordDayStatsTests(unittest.TestCase):
+    def test_daily_stats(self) -> None:
+        zone = timezone(timedelta(hours=-8))
+        day = date(2026, 12, 25)
+
+        def record(hour: int, minute: int, weight: int, duration: int, *,
+                   pet_id: int = 1, record_day: int = 25, dp_code: str = "20") -> PetRecord:
+            return PetRecord.from_json({
+                "time": int(datetime(2026, 12, record_day, hour, minute, tzinfo=zone)
+                            .timestamp() * 1000),
+                "matchRspVO": {"id": pet_id},
+                "dpCode": dp_code,
+                "value": f"02{weight:04x}{duration:04x}",
+            })
+
+        older = record(1, 0, 4001, 10)
+        newest_weight = record(17, 0, 5000, 11, dp_code="TOILET_USAGE_DATA")
+        latest = record(23, 59, 0, 12)
+        stats = PetRecordDayStats.from_records(
+            [newest_weight, record(20, 0, 9000, 100, pet_id=2),
+             record(23, 59, 6000, 100, record_day=24), latest, older],
+            day,
+            zone,
+            pet_id=1,
+        )
+        self.assertEqual(stats, PetRecordDayStats(3, 11, latest.record_time, 5.0, 4.5))
+
+    def test_rounds_half_up_and_excludes_undecodable_measurements(self) -> None:
+        zone = UTC
+        day = date(1970, 1, 1)
+        records = [
+            PetRecord.from_json({"time": 1000, "dpCode": "20", "value": "020fa0000a"}),
+            PetRecord.from_json({"time": 2000, "dpCode": "20", "value": "020fa1000b"}),
+            PetRecord.from_json({"time": 3000, "dpCode": "20", "value": "bad"}),
+            PetRecord.from_json({"dpCode": "20", "value": "020fa0000a"}),
+        ]
+        self.assertEqual(
+            PetRecordDayStats.from_records(records, day, zone),
+            PetRecordDayStats(3, 11, 3000, 4.001, 4.0),
+        )
+
+    def test_empty_day(self) -> None:
+        self.assertEqual(
+            PetRecordDayStats.from_records([], date(1970, 1, 1), UTC),
+            PetRecordDayStats(0, 0, None, None, None),
+        )
+
+    def test_missing_measurements(self) -> None:
+        record = PetRecord.from_json({"time": 1000, "dpCode": "20", "value": "bad"})
+        self.assertEqual(
+            PetRecordDayStats.from_records([record], date(1970, 1, 1), UTC),
+            PetRecordDayStats(1, 0, 1000, None, None),
+        )
+
+
 class PetMethodTests(unittest.IsolatedAsyncioTestCase):
     async def test_pets(self) -> None:
         account, api = _account([PET_ROW])
@@ -212,22 +272,58 @@ class PetMethodTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await account.pets(1), ())
 
     async def test_pet_records(self) -> None:
-        account, api = _account({"list": [{"petId": 170099}], "total": 1})
+        account, api = _account({
+            "data": [{"petId": 170099}],
+            "totalCount": 11,
+            "pageNo": 2,
+            "pageSize": 10,
+            "hasNext": False,
+        })
         page = await account.pet_records(
-            284696674, pet_id=170099, page_no=1, page_size=10,
-            start_time=1000, end_time=2000, log_type=3,
+            284696674, device_id="dev1", pet_id=170099, page_no=2, page_size=10,
+            start_time=1000, end_time=2000, log_type="excretionDurationReport",
         )
         action, version, post = api.last_call["args"]
-        self.assertEqual(action, "m.ha.pet.record.list")
-        self.assertEqual(version, "1.0")
-        q = json.loads(post["queryJson"])
-        self.assertEqual(q["petId"], 170099)
-        self.assertEqual(q["pageNo"], 1)
-        self.assertEqual(q["pageSize"], 10)
-        self.assertEqual(q["startTime"], 1000)
-        self.assertEqual(q["endTime"], 2000)
-        self.assertEqual(q["logType"], 3)
+        self.assertEqual((action, version), ("m.ha.pet.record.list", "1.0"))
+        self.assertEqual(json.loads(post["queryJson"]), {
+            "ownerId": "284696674",
+            "devId": "dev1",
+            "petId": [170099],
+            "pageNo": 2,
+            "pageSize": 10,
+            "startTime": 1000,
+            "endTime": 2000,
+            "logType": ["excretionDurationReport"],
+        })
         self.assertEqual(page.records[0].pet_id, 170099)
+        self.assertEqual(page.total, 11)
+        self.assertEqual(page.page_no, 2)
+        self.assertEqual(page.page_size, 10)
+        self.assertFalse(page.has_next)
+
+    async def test_pet_records_device_only_with_multiple_filters(self) -> None:
+        account, api = _account({})
+        await account.pet_records(
+            device_id="dev1",
+            pet_id=[1, 2],
+            log_type=["excretionDurationReport", "other"],
+        )
+        self.assertEqual(json.loads(api.last_call["args"][2]["queryJson"]), {
+            "devId": "dev1",
+            "petId": [1, 2],
+            "logType": ["excretionDurationReport", "other"],
+            "pageNo": 1,
+            "pageSize": 20,
+        })
+
+    async def test_pet_records_owner_only(self) -> None:
+        account, api = _account({})
+        await account.pet_records(123)
+        self.assertEqual(json.loads(api.last_call["args"][2]["queryJson"]), {
+            "ownerId": "123",
+            "pageNo": 1,
+            "pageSize": 20,
+        })
 
     async def test_add_pet(self) -> None:
         account, api = _account(True)
@@ -253,14 +349,12 @@ class PetMethodTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p["id"], 170099)
         self.assertEqual(p["weight"], 8700)
 
-    async def test_delete_pet_uses_update(self) -> None:
+    async def test_delete_pet(self) -> None:
         account, api = _account(True)
         await account.delete_pet(284696674, 170099)
-        action, _, post = api.last_call["args"]
-        self.assertEqual(action, "m.ha.pet.group.update")
-        p = json.loads(post["petJson"])
-        self.assertEqual(p["id"], 170099)
-        self.assertEqual(p["activeness"], 0)
+        api.request.assert_awaited_once_with(
+            "m.ha.pet.group.delete", "1.0", {"petId": 170099, "ownerId": "284696674"}
+        )
 
 
 class DeviceManagementTests(unittest.IsolatedAsyncioTestCase):

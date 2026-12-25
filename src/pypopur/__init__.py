@@ -1,6 +1,6 @@
 """Async local-first Popur S7 library for firmware 4.x/app-v2."""
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
 
 from .activity import (
     ACTIVITY_EVENT_TYPES,
@@ -141,6 +141,7 @@ from .reads import (
     OperateLogEntry,
     Pet,
     PetRecord,
+    PetRecordDayStats,
     PetRecordPage,
     TimerGroup,
     TimerItem,
@@ -233,6 +234,7 @@ __all__ = [
     "PanelToggles",
     "Pet",
     "PetRecord",
+    "PetRecordDayStats",
     "PetRecordPage",
     "PipelineTransport",
     "PopurAccount",
