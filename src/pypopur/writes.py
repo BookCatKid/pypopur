@@ -22,20 +22,26 @@ PET_TYPE_CAT = "cat"
 
 
 def pet_query_json(
-    owner_id: str | int,
+    owner_id: str | int | None = None,
     *,
+    device_id: str | None = None,
     biz_types: Sequence[int] = (PET_BIZ_TYPE,),
     start_time: int | None = None,
     end_time: int | None = None,
-    log_type: int | None = None,
-    pet_id: int | None = None,
+    log_type: str | Sequence[str] | None = None,
+    pet_id: int | Sequence[int] | None = None,
     page_no: int | None = None,
     page_size: int | None = None,
 ) -> str:
     """``queryJson`` string for ``m.ha.pet.group.list`` /
     ``m.ha.pet.record.list``. ``owner_id`` is the home gid; only the
-    fields the app sets are emitted."""
-    query: dict[str, Any] = {"ownerId": str(owner_id)}
+    fields the app sets are emitted. Pass an empty ``biz_types`` for
+    record queries, which do not include this field."""
+    query: dict[str, Any] = {}
+    if device_id is not None:
+        query["devId"] = device_id
+    if owner_id is not None:
+        query["ownerId"] = str(owner_id)
     if biz_types:
         query["bizTypes"] = list(biz_types)
     if start_time is not None:
@@ -43,9 +49,9 @@ def pet_query_json(
     if end_time is not None:
         query["endTime"] = end_time
     if log_type is not None:
-        query["logType"] = log_type
+        query["logType"] = [log_type] if isinstance(log_type, str) else list(log_type)
     if pet_id is not None:
-        query["petId"] = pet_id
+        query["petId"] = [pet_id] if isinstance(pet_id, int) else list(pet_id)
     if page_no is not None:
         query["pageNo"] = page_no
     if page_size is not None:

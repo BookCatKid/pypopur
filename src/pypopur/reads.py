@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import base64
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import date, datetime, tzinfo
+from math import floor
+from statistics import median
 from typing import Any
 
 from .sdk.thing_model import ThingSmartThingModel
@@ -304,7 +307,7 @@ class PetRecord:
         """Decode ``value`` for ``toilet_usage_data`` records — the
         app's ``ToiletUsageDataKt`` parse (≥5 bytes, weight at [1:3],
         duration at [3:5]). ``None`` for other dpCodes/short payloads."""
-        if self.dp_code not in ("toilet_usage_data", "20") or not self.value:
+        if (self.dp_code or "").lower() not in ("toilet_usage_data", "20") or not self.value:
             return None
         data = _decode_record_value(self.value)
         if data is None or len(data) < 5:
@@ -358,6 +361,8 @@ class PetRecordPage:
     total: int | None
     has_next: bool
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    page_no: int | None = None
+    page_size: int | None = None
 
     @classmethod
     def from_json(cls, obj: Any) -> PetRecordPage:
@@ -365,12 +370,12 @@ class PetRecordPage:
         total: int | None = None
         has_next = False
         if isinstance(obj, Mapping):
-            total = _int_or_none(obj.get("total"))
+            total = _int_or_none(obj.get("totalCount", obj.get("total")))
             has_next = bool(obj.get("hasNext"))
             rows = next(
                 (
                     obj[key]
-                    for key in ("list", "records", "dps", "data")
+                    for key in ("data", "list", "records", "dps")
                     if isinstance(obj.get(key), list)
                 ),
                 (),
@@ -378,8 +383,66 @@ class PetRecordPage:
         records = tuple(
             PetRecord.from_json(row) for row in rows if isinstance(row, Mapping)
         ) if isinstance(rows, list) else ()
-        return cls(records=records, total=total, has_next=has_next,
-                   raw=dict(obj) if isinstance(obj, Mapping) else {"list": rows})
+        return cls(
+            records=records,
+            total=total,
+            has_next=has_next,
+            raw=dict(obj) if isinstance(obj, Mapping) else {"list": rows},
+            page_no=_int_or_none(obj.get("pageNo")) if isinstance(obj, Mapping) else None,
+            page_size=_int_or_none(obj.get("pageSize")) if isinstance(obj, Mapping) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PetRecordDayStats:
+    """Daily visit statistics from the pet usage records.
+
+    Latest/median weights are in kilograms; last_visit_time is epoch milliseconds.
+    """
+
+    visit_count: int
+    average_stay_seconds: int
+    last_visit_time: int | None
+    latest_weight_kg: float | None
+    median_weight_kg: float | None
+
+    @classmethod
+    def from_records(
+        cls,
+        records: Iterable[PetRecord],
+        day: date,
+        zone: tzinfo,
+        *,
+        pet_id: int | None = None,
+    ) -> PetRecordDayStats:
+        """Summarize all supplied usage records for a local calendar day.
+
+        Supply records from all relevant pages for the desired day.
+        """
+        visits = sorted(
+            (
+                (record.record_time, record.toilet_usage())
+                for record in records
+                if record.record_time is not None
+                and (pet_id is None or record.pet_id == pet_id)
+                and datetime.fromtimestamp(record.record_time / 1000, zone).date() == day
+            ),
+            key=lambda visit: visit[0],
+            reverse=True,
+        )
+        durations = [usage.duration_seconds for _, usage in visits if usage is not None]
+        weights = [
+            usage.weight_grams
+            for _, usage in visits
+            if usage is not None and usage.weight_grams > 0
+        ]
+        return cls(
+            visit_count=len(visits),
+            average_stay_seconds=floor(sum(durations) / len(durations) + 0.5) if durations else 0,
+            last_visit_time=visits[0][0] if visits else None,
+            latest_weight_kg=weights[0] / 1000 if weights else None,
+            median_weight_kg=int(median(weights)) / 1000 if weights else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +476,7 @@ __all__ = [
     "OperateLogEntry",
     "Pet",
     "PetRecord",
+    "PetRecordDayStats",
     "PetRecordPage",
     "ThingSmartThingModel",
     "TimerGroup",
