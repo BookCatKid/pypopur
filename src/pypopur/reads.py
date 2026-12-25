@@ -238,12 +238,15 @@ class Pet:
     weight: int | None
     birth: int | None
     avatar: str | None
-    avatar_display: str | None
     ext_info: str | None
     owner_id: str | None
     activeness: int | None
     gmt_create: int | None
     gmt_modified: int | None
+    # Last on purpose: the pre-signed display URL is a bearer credential,
+    # kept out of ``repr`` like ``raw``, and defaulted so older callers
+    # that construct ``Pet`` without it keep working.
+    avatar_display: str | None = field(default=None, repr=False)
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod

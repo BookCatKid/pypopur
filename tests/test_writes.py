@@ -146,6 +146,31 @@ class BeanTests(unittest.TestCase):
         # still recover the display URL.
         self.assertEqual(pet.raw["avatar"], relative)
         self.assertEqual(pet.raw["avatarDisplay"], signed)
+        # The display URL is a pre-signed bearer credential: like ``raw``,
+        # it must never surface in the generated repr (logs, tracebacks).
+        self.assertNotIn(signed, repr(pet))
+
+    def test_pet_constructible_without_avatar_display(self) -> None:
+        """``avatar_display`` is the last field and defaulted, so callers
+        that construct ``Pet`` without it — written against older releases
+        — keep working instead of raising ``TypeError``."""
+        pet = Pet(
+            pet_id=1,
+            name="Leo",
+            pet_type="cat",
+            breed_code=None,
+            breed_name=None,
+            sex=None,
+            weight=None,
+            birth=None,
+            avatar=None,
+            ext_info=None,
+            owner_id=None,
+            activeness=None,
+            gmt_create=None,
+            gmt_modified=None,
+        )
+        self.assertIsNone(pet.avatar_display)
 
     def test_pet_record_page_wrapped(self) -> None:
         page = PetRecordPage.from_json(
