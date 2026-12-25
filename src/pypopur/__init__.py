@@ -8,6 +8,8 @@ from .activity import (
     ActivityEvent,
     extract_activity_events,
 )
+from .ble import BleTuyaTransport, discover_tuya_ble
+from .ble_protocol import BleDatapoint, BleProtocolError, DpType
 from .bootstrap import LocalConfigBootstrap, resolve_local_config
 from .client import PopurClient
 from .cloud import (
@@ -193,6 +195,9 @@ __all__ = [
     "AuthenticationError",
     "BinStatus",
     "BizProp",
+    "BleDatapoint",
+    "BleProtocolError",
+    "BleTuyaTransport",
     "CalibrationLevel",
     "CatPresence",
     "CloudBackend",
@@ -207,6 +212,7 @@ __all__ = [
     "DpAliasInfo",
     "DpAliasStatus",
     "DpId",
+    "DpType",
     "DstInterval",
     "DustbinSettings",
     "DustbinSwitch",
