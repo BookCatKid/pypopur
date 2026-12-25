@@ -238,6 +238,7 @@ class Pet:
     activeness: int | None
     gmt_create: int | None
     gmt_modified: int | None
+    avatar_display: str | None = field(default=None, repr=False)
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -252,6 +253,7 @@ class Pet:
             weight=_int_or_none(obj.get("weight")),
             birth=_int_or_none(obj.get("birth")),
             avatar=_str_or_none(obj.get("avatar")),
+            avatar_display=_str_or_none(obj.get("avatarDisplay")),
             ext_info=_str_or_none(obj.get("extInfo")),
             owner_id=_str_or_none(obj.get("ownerId")),
             activeness=_int_or_none(obj.get("activeness")),

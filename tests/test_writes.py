@@ -123,6 +123,40 @@ class BeanTests(unittest.TestCase):
         self.assertEqual(pet.ext_info, "Leopold Zoom Roff")
         self.assertEqual(pet.owner_id, "284696674")
         self.assertEqual(pet.activeness, 1)
+        self.assertEqual(pet.avatar, "")
+        self.assertIsNone(pet.avatar_display)
+
+    def test_pet_from_json_with_photo(self) -> None:
+        relative = "smart/user_res/az/pet/avatar_upload_abc123.jpg"
+        signed = (
+            "https://popur-cdn.example.com/pet/avatar_upload_abc123.jpg"
+            "?X-Amz-Expires=3600&X-Amz-Signature=deadbeef"
+        )
+        pet = Pet.from_json(dict(PET_ROW, avatar=relative, avatarDisplay=signed))
+        self.assertEqual(pet.avatar, relative)
+        self.assertEqual(pet.avatar_display, signed)
+        self.assertEqual(pet.raw["avatar"], relative)
+        self.assertEqual(pet.raw["avatarDisplay"], signed)
+        self.assertNotIn(signed, repr(pet))
+
+    def test_pet_constructible_without_avatar_display(self) -> None:
+        pet = Pet(
+            pet_id=1,
+            name="Leo",
+            pet_type="cat",
+            breed_code=None,
+            breed_name=None,
+            sex=None,
+            weight=None,
+            birth=None,
+            avatar=None,
+            ext_info=None,
+            owner_id=None,
+            activeness=None,
+            gmt_create=None,
+            gmt_modified=None,
+        )
+        self.assertIsNone(pet.avatar_display)
 
     def test_pet_record_page_wrapped(self) -> None:
         page = PetRecordPage.from_json(
