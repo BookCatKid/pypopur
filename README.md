@@ -6,6 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Tests](https://github.com/BookCatKid/pypopur/actions/workflows/ci.yml/badge.svg)](https://github.com/BookCatKid/pypopur/actions/workflows/ci.yml)
 
+**Own a Popur X5?** `pypopur` currently supports only the S7. I don’t have an X5 to test with, but I’d be happy to accept a pull request adding X5 support. Please include what you tested on your X5 and how it went.
+
 ## Features
 
 - **LAN control** — Tuya protocol 3.5 session-key negotiation, DP read/write over TCP:6668, auto-protocol probing (3.1–3.5), heartbeat keepalive, stale-session recovery
